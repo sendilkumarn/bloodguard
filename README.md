@@ -16,13 +16,31 @@ It analyses what a command would *do* — so `rm -rf ./data`, `find ./data -dele
 curl -fsSL https://raw.githubusercontent.com/sendilkumarn/bloodguard/main/install.sh | sh
 ```
 
-Installs the latest prebuilt release binary (with SHA-256 verification) to `~/.local/bin/bloodguard`.
+Installs the latest prebuilt release binary (with SHA-256 verification) to `~/.local/bin/bloodguard`. To track the rolling nightly build instead:
+
+```sh
+BLOODGUARD_VERSION=nightly curl -fsSL https://raw.githubusercontent.com/sendilkumarn/bloodguard/main/install.sh | sh
+```
+
+### npm / npx
+
+```sh
+npx @sendilkumarn/bloodguard explain 'rm -rf ./data'
+# or install globally
+npm install -g @sendilkumarn/bloodguard
+```
+
+### mise / ubi
+
+```sh
+mise use -g ubi:sendilkumarn/bloodguard
+```
 
 ### macOS
 
-- **Homebrew** (formula in [packaging/homebrew/bloodguard.rb](packaging/homebrew/bloodguard.rb)):
+- **Homebrew** (tap or local formula in [packaging/homebrew/bloodguard.rb](packaging/homebrew/bloodguard.rb)):
   ```sh
-  brew install --formula packaging/homebrew/bloodguard.rb
+  brew install sendilkumarn/tap/bloodguard
   ```
 - **macOS `.pkg` installer**: download `bloodguard-<version>-macos-arm64.pkg` from [GitHub Releases](https://github.com/sendilkumarn/bloodguard/releases), or build locally with `sh packaging/macos/build-pkg.sh`.
 
@@ -59,11 +77,24 @@ sudo snap install --classic --dangerous bloodguard_*.snap
 nix run github:sendilkumarn/bloodguard -- --help
 ```
 
-### Container (Docker / Podman)
+### Container (GHCR / Docker / Podman)
+
+```sh
+docker run --rm ghcr.io/sendilkumarn/bloodguard:latest explain 'rm -rf ./data'
+```
+
+Or build locally from [Containerfile](Containerfile):
 
 ```sh
 docker build -f Containerfile -t bloodguard .
-docker run --rm bloodguard explain 'rm -rf ./data'
+```
+
+### Verifying Release Provenance
+
+Every release artifact and container image is signed with [GitHub Artifact Attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations):
+
+```sh
+gh attestation verify bloodguard-*.tar.gz -R sendilkumarn/bloodguard
 ```
 
 ### Build from Source
