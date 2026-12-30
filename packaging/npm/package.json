@@ -1,0 +1,39 @@
+{
+  "name": "@sendilkumarn/bloodguard",
+  "version": "0.1.0",
+  "description": "Catch common dangerous actions by coding agents before they run",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sendilkumarn/bloodguard.git",
+    "directory": "packaging/npm"
+  },
+  "homepage": "https://github.com/sendilkumarn/bloodguard",
+  "bugs": "https://github.com/sendilkumarn/bloodguard/issues",
+  "keywords": [
+    "bloodguard",
+    "diffguard",
+    "security",
+    "coding-agents",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "cli"
+  ],
+  "os": ["darwin", "linux"],
+  "cpu": ["x64", "arm64"],
+  "bin": {
+    "bloodguard": "bin/bloodguard.js"
+  },
+  "files": [
+    "bin/",
+    "install.js",
+    "README.md"
+  ],
+  "scripts": {
+    "postinstall": "node install.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
