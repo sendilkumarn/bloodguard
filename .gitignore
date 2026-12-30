@@ -1,6 +1,16 @@
 # Blood build & cache artifacts
 .blood/
 bloodguard
+dist/
+flatpak-build/
+flatpak-repo/
+.flatpak-builder/
+*.snap
+*.flatpak
+*.AppImage
+*.deb
+*.rpm
+*.pkg
 *.o
 *.a
 *.dylib
