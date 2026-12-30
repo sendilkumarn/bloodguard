@@ -18,11 +18,13 @@ external network calls and no AI model.
 
 %install
 install -Dm755 %{SOURCE0} %{buildroot}%{_bindir}/bloodguard
+install -Dm644 %{SOURCE1} %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
+install -Dm644 %{SOURCE2} %{buildroot}%{_datadir}/doc/%{name}/README.md
 install -Dm644 %{SOURCE3} %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/bloodguard.png
 
 %files
-%license %{SOURCE1}
-%doc %{SOURCE2}
+%license %{_datadir}/licenses/%{name}/LICENSE
+%doc %{_datadir}/doc/%{name}/README.md
 %{_bindir}/bloodguard
 %{_datadir}/icons/hicolor/512x512/apps/bloodguard.png
 
