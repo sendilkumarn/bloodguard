@@ -1,0 +1,36 @@
+# Maintainer: Sendil Kumar N <https://github.com/sendilkumarn/bloodguard>
+pkgname=bloodguard
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Catch common dangerous actions by coding agents before they run"
+arch=('x86_64' 'aarch64')
+url="https://github.com/sendilkumarn/bloodguard"
+license=('Apache-2.0')
+depends=('glibc')
+makedepends=('clang' 'curl')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+    cd "${srcdir}/${pkgname}-${pkgver}"
+    if ! command -v blood >/dev/null 2>&1; then
+        curl -fsSL https://blood-lang.org/install.sh | sh
+        export PATH="$HOME/.blood/bin:$PATH"
+    fi
+    blood check
+    blood build --release -o bloodguard
+}
+
+check() {
+    cd "${srcdir}/${pkgname}-${pkgver}"
+    export PATH="$HOME/.blood/bin:$PATH"
+    blood test
+}
+
+package() {
+    cd "${srcdir}/${pkgname}-${pkgver}"
+    install -Dm755 bloodguard "${pkgdir}/usr/bin/bloodguard"
+    install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+    install -Dm644 assets/logo.png "${pkgdir}/usr/share/icons/hicolor/512x512/apps/bloodguard.png"
+}

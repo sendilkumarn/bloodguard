@@ -1,0 +1,22 @@
+# Maintainer: Sendil Kumar N <https://github.com/sendilkumarn/bloodguard>
+pkgname=bloodguard-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Catch common dangerous actions by coding agents before they run (prebuilt binary)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/sendilkumarn/bloodguard"
+license=('Apache-2.0')
+depends=('glibc')
+provides=('bloodguard')
+conflicts=('bloodguard')
+source_x86_64=("${url}/releases/download/v${pkgver}/bloodguard-v${pkgver}-x86_64-unknown-linux-gnu.tar.gz")
+source_aarch64=("${url}/releases/download/v${pkgver}/bloodguard-v${pkgver}-aarch64-unknown-linux-gnu.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+    install -Dm755 "${srcdir}/bloodguard" "${pkgdir}/usr/bin/bloodguard"
+    if [ -f "${srcdir}/LICENSE" ]; then
+        install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    fi
+}
