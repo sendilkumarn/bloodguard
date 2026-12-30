@@ -1,0 +1,17 @@
+# Blood build & cache artifacts
+.blood/
+bloodguard
+*.o
+*.a
+*.dylib
+*.so
+*.ir
+*.ll
+*.profdata
+*.profraw
+
+# OS & editor files
+.DS_Store
+.vscode/
+.idea/
+*.swp

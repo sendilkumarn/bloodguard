@@ -1,0 +1,7 @@
+Package {
+    name: "bloodguard"
+    version: "0.1.0"
+    entry: "bloodguard.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "toml", source: .Blood }]
+}

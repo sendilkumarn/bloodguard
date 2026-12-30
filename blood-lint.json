@@ -1,0 +1,3 @@
+{
+  "allow": ["unwired_export", "bool_param_flag", "silent_catch", "empty_catch_swallow", "manual_for_else", "needless_clone"]
+}
