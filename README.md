@@ -8,7 +8,65 @@ A pure-Blood implementation of [diffguard](https://github.com/sendilkumarn/diffg
 
 It analyses what a command would *do* — so `rm -rf ./data`, `find ./data -delete`, and `bash -c "rm -rf ./data"` are all recognised as deleting `./data`. It runs locally with zero external network calls and no AI model.
 
-## Build & Install
+## Installation
+
+### Quick Install (macOS & Linux)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sendilkumarn/bloodguard/main/install.sh | sh
+```
+
+Installs the latest prebuilt release binary (with SHA-256 verification) to `~/.local/bin/bloodguard`.
+
+### macOS
+
+- **Homebrew** (formula in [packaging/homebrew/bloodguard.rb](packaging/homebrew/bloodguard.rb)):
+  ```sh
+  brew install --formula packaging/homebrew/bloodguard.rb
+  ```
+- **macOS `.pkg` installer**: download `bloodguard-<version>-macos-arm64.pkg` from [GitHub Releases](https://github.com/sendilkumarn/bloodguard/releases), or build locally with `sh packaging/macos/build-pkg.sh`.
+
+### Linux
+
+- **Debian / Ubuntu (`.deb`)**: download `bloodguard_<version>_<arch>.deb` from Releases and run `sudo apt install ./bloodguard_*.deb` (or build with `sh packaging/linux/build-deb.sh`).
+- **Fedora / RHEL / openSUSE (`.rpm`)**: download the `.rpm` from Releases and run `sudo dnf install ./bloodguard-*.rpm` (or build with `sh packaging/linux/build-rpm.sh`).
+- **Arch Linux (AUR)**: use [packaging/linux/aur/PKGBUILD](packaging/linux/aur/PKGBUILD) (source) or [packaging/linux/aur/PKGBUILD-bin](packaging/linux/aur/PKGBUILD-bin) (prebuilt binary) with `makepkg -si`.
+- **AppImage**: build a portable AppImage with `sh packaging/linux/build-appimage.sh`.
+
+### Flatpak
+
+Download `bloodguard-<version>-x86_64.flatpak` from Releases and install:
+
+```sh
+flatpak install --user bloodguard-*.flatpak
+flatpak run io.github.sendilkumarn.bloodguard --help
+```
+
+Or build from [packaging/flatpak/io.github.sendilkumarn.bloodguard.yml](packaging/flatpak/io.github.sendilkumarn.bloodguard.yml) using `flatpak-builder`.
+
+### Snap
+
+Build and install from [snap/snapcraft.yaml](snap/snapcraft.yaml):
+
+```sh
+snapcraft pack
+sudo snap install --classic --dangerous bloodguard_*.snap
+```
+
+### Nix
+
+```sh
+nix run github:sendilkumarn/bloodguard -- --help
+```
+
+### Container (Docker / Podman)
+
+```sh
+docker build -f Containerfile -t bloodguard .
+docker run --rm bloodguard explain 'rm -rf ./data'
+```
+
+### Build from Source
 
 Requires the [Blood](https://blood-lang.org) toolchain (`blood >= 0.0.28`):
 
@@ -18,10 +76,10 @@ blood test
 blood build --release -o bloodguard
 ```
 
-Or install directly to `~/.local/bin/bloodguard`:
+Or install directly from a local checkout to `~/.local/bin/bloodguard`:
 
 ```sh
-./install.sh
+./install.sh --from-source
 ```
 
 ## Commands
