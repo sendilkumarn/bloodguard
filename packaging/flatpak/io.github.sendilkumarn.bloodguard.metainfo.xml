@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="console-application">
+  <id>io.github.sendilkumarn.bloodguard</id>
+  <name>bloodguard</name>
+  <summary>Catch common dangerous actions by coding agents before they run</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <developer id="io.github.sendilkumarn">
+    <name>Sendil Kumar N</name>
+  </developer>
+  <description>
+    <p>
+      bloodguard is a pure-Blood implementation of diffguard that analyses what a
+      shell command would do and catches common dangerous actions by coding agents
+      (Claude Code, OpenAI Codex CLI, and Antigravity) before they execute.
+    </p>
+    <p>
+      It runs locally with zero external network calls and no AI model, failing
+      closed on errors and keeping unknown values unknown.
+    </p>
+  </description>
+  <url type="homepage">https://github.com/sendilkumarn/bloodguard</url>
+  <url type="bugtracker">https://github.com/sendilkumarn/bloodguard/issues</url>
+  <url type="vcs-browser">https://github.com/sendilkumarn/bloodguard</url>
+  <provides>
+    <binary>bloodguard</binary>
+  </provides>
+  <categories>
+    <category>Development</category>
+    <category>Security</category>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-30">
+      <description>
+        <p>Initial release of bloodguard.</p>
+      </description>
+    </release>
+  </releases>
+</component>

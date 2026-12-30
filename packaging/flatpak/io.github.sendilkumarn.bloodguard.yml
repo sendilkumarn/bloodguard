@@ -1,0 +1,25 @@
+app-id: io.github.sendilkumarn.bloodguard
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: bloodguard
+
+finish-args:
+  # bloodguard inspects coding agent configs (~/.config, ~/.claude, ~/.codex, ~/.gemini),
+  # project repositories, and local worktrees without network access.
+  - --filesystem=home
+  - --filesystem=host:ro
+
+modules:
+  - name: bloodguard
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 bloodguard /app/bin/bloodguard
+      - install -Dm644 assets/logo.png /app/share/icons/hicolor/512x512/apps/io.github.sendilkumarn.bloodguard.png
+      - install -Dm644 packaging/flatpak/io.github.sendilkumarn.bloodguard.metainfo.xml /app/share/metainfo/io.github.sendilkumarn.bloodguard.metainfo.xml
+      - install -Dm644 LICENSE /app/share/licenses/io.github.sendilkumarn.bloodguard/LICENSE
+    sources:
+      # When building from a prebuilt release binary, place the compiled
+      # `bloodguard` binary at the repository root before running flatpak-builder.
+      - type: dir
+        path: ../..

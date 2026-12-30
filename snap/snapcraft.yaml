@@ -1,0 +1,51 @@
+name: bloodguard
+base: core24
+version: '0.1.0'
+summary: Catch common dangerous actions by coding agents before they run
+description: |
+  bloodguard is a pure-Blood implementation of diffguard that analyses what a
+  shell command would do and catches common dangerous actions by coding agents
+  (Claude Code, OpenAI Codex CLI, and Antigravity) before they execute.
+
+  It runs locally with zero external network calls and no AI model.
+
+license: Apache-2.0
+icon: assets/logo.png
+website: https://github.com/sendilkumarn/bloodguard
+source-code: https://github.com/sendilkumarn/bloodguard
+issues: https://github.com/sendilkumarn/bloodguard/issues
+
+grade: stable
+# Classic confinement is required so bloodguard can inspect arbitrary project
+# worktrees, coding agent configs, and open ports on the host.
+confinement: classic
+
+platforms:
+  amd64:
+  arm64:
+
+apps:
+  bloodguard:
+    command: bin/bloodguard
+
+parts:
+  bloodguard:
+    plugin: nil
+    source: .
+    build-packages:
+      - curl
+      - clang
+      - ca-certificates
+    override-build: |
+      if [ ! -x "$CRAFT_PART_SRC/bloodguard" ]; then
+        curl -fsSL https://blood-lang.org/install.sh | sh
+        export PATH="$HOME/.blood/bin:$PATH"
+        blood check
+        blood test
+        blood build --release -o "$CRAFT_PART_BUILD/bloodguard"
+        BIN="$CRAFT_PART_BUILD/bloodguard"
+      else
+        BIN="$CRAFT_PART_SRC/bloodguard"
+      fi
+      install -Dm755 "$BIN" "$CRAFT_PART_INSTALL/bin/bloodguard"
+      install -Dm644 "$CRAFT_PART_SRC/LICENSE" "$CRAFT_PART_INSTALL/usr/share/doc/bloodguard/LICENSE"
