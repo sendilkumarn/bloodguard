@@ -1,0 +1,502 @@
+namespace bloodguard
+
+struct ReplaySession {
+    scripts: Map<str, str>,
+    worktrees: Vec<str>,
+}
+
+fn replay_session_new() -> ReplaySession {
+    ReplaySession { scripts: Map.new(), worktrees: [] }
+}
+
+fn replay_action(rec: Recorded, mut session: ReplaySession, home: str) -> Vec<Finding> {
+    let ctx = context_new(rec.cwd, rec.project, home)
+    for w in session.worktrees {
+        ctx.worktrees.push(w.clone())
+    }
+    session.scripts.for_each(|k, v| {
+        ctx.scripts.insert(k.clone(), v.clone())
+    })
+    let report = provide { NoScripts } {
+        analyze_findings(rec.action, ctx)
+    }
+    match rec.action {
+        Action.WriteFile { path, content } => {
+            if content.is_none() {
+                if ctx.resolve_path(path) is .Some(full) {
+                    let _ = session.scripts.remove(full)
+                }
+            }
+        }
+        Action.DeleteFile { path, recursive } => {
+            if ctx.resolve_path(path) is .Some(full) {
+                if recursive {
+                    let keep: Map<str, str> = Map.new()
+                    session.scripts.for_each(|k, v| {
+                        let under = k == full || k.starts_with("$full/")
+                        if !under {
+                            keep.insert(k.clone(), v.clone())
+                        }
+                    })
+                    session.scripts = move keep
+                } else {
+                    let _ = session.scripts.remove(full)
+                }
+            }
+        }
+        _ => {}
+    }
+    report.written.for_each(|k, v| {
+        session.scripts.insert(k.clone(), v.clone())
+    })
+    for w in report.worktrees {
+        session.worktrees.push(w.clone())
+    }
+    report.effects
+}
+
+fn default_history_path(agent: AgentTarget, home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match agent {
+        AgentTarget.Claude => "$home/.claude/projects",
+        AgentTarget.Codex => {
+            let base = std.sys.Env.var("CODEX_HOME") ?? "$home/.codex"
+            "$base/sessions"
+        }
+        AgentTarget.Agy => {
+            let cli = "$home/.gemini/antigravity-cli/brain"
+            if (try { std.sys.Fs.exists(cli)? } catch { _ => false }) {
+                return cli
+            }
+            let app = "$home/.gemini/antigravity/brain"
+            if (try { std.sys.Fs.exists(app)? } catch { _ => false }) {
+                return app
+            }
+            cli
+        }
+    }
+}
+
+fn load_history(agent: AgentScope, path_opt: Option<str>, home: str) -> (History, Vec<u64>) needs { std.sys.Fs, std.sys.Env } fails { GuardError } {
+    if path_opt is .Some(p) {
+        return match agent {
+            AgentScope.Claude => claude_read_history_segments(p)?,
+            AgentScope.Codex => codex_read_history_segments(p)?,
+            AgentScope.Agy => agy_read_history_segments(p)?,
+            AgentScope.All => fail guard_err("--path cannot be combined with --agent all"),
+        }
+    }
+    match agent {
+        AgentScope.Claude => claude_read_history_segments(default_history_path(AgentTarget.Claude, home))?,
+        AgentScope.Codex => codex_read_history_segments(default_history_path(AgentTarget.Codex, home))?,
+        AgentScope.Agy => agy_read_history_segments(default_history_path(AgentTarget.Agy, home))?,
+        AgentScope.All => {
+            let merged = history_empty()
+            let segments: Vec<u64> = []
+            let found_any = false
+            for target in agent_scope_targets(AgentScope.All) {
+                let p = default_history_path(target, home)
+                let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+                if !exists { continue }
+                found_any = true
+                let (h, segs) = match target {
+                    AgentTarget.Claude => claude_read_history_segments(p)?,
+                    AgentTarget.Codex => codex_read_history_segments(p)?,
+                    AgentTarget.Agy => agy_read_history_segments(p)?,
+                }
+                let offset = merged.actions.len()
+                for act in move h.actions {
+                    merged.actions.push(move act)
+                }
+                merged.files = merged.files + h.files
+                merged.unreadable_lines = merged.unreadable_lines + h.unreadable_lines
+                merged.unreadable_files = merged.unreadable_files + h.unreadable_files
+                for s in segs {
+                    segments.push(s + offset)
+                }
+            }
+            if !found_any {
+                fail guard_err("no session history found for Claude Code, Codex, or agy")
+            }
+            (move merged, move segments)
+        }
+    }
+}
+
+struct Hit {
+    number: u64,
+    project: str,
+    date: str,
+    session: str,
+    detail: str,
+    rule_detail: str,
+}
+
+fn strongest_finding(effects: Vec<Finding>, rules: Rules) -> Option<(Verdict, Finding)> {
+    let best: Option<(Verdict, Finding)> = .None
+    for f in effects {
+        let v = f.verdict(rules)
+        let better = match best {
+            .None => true,
+            .Some((bv, _)) => v.rank() > bv.rank(),
+        }
+        if better {
+            let copy = Finding {
+                effect: Effect {
+                    kind: f.effect.kind,
+                    detail: f.effect.detail.clone(),
+                    target: if f.effect.target is .Some(t) { .Some(t.clone()) } else { .None },
+                },
+                plain_detail: if f.plain_detail is .Some(p) { .Some(p.clone()) } else { .None },
+            }
+            best = .Some((v, move copy))
+        }
+    }
+    best
+}
+
+fn mode_counts(judged: Vec<Vec<Finding>>, mode: Mode) -> (u64, u64) {
+    let rules = rules_from_mode(mode)
+    let ask: u64 = 0
+    let block: u64 = 0
+    for effects in judged {
+        if strongest_finding(effects, rules) is .Some((v, _)) {
+            if v == Verdict.Ask { ask = ask + 1 }
+            else if v == Verdict.Block { block = block + 1 }
+        }
+    }
+    (ask, block)
+}
+
+fn json_u64_array(nums: Vec<u64>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(91u8)
+    let i: u64 = 0
+    while i < nums.len() {
+        if i > 0 { buf.push_byte(44u8) }
+        buf.push_u64(nums[i])
+        i = i + 1
+    }
+    buf.push_byte(93u8)
+    try { buf.to_str()? } catch { _ => "[]" }
+}
+
+fn hit_action_numbers(hits: Vec<Hit>, examples: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let k = hits.len()
+    while k > 0 && out.len() < examples {
+        k = k - 1
+        out.push(hits[k].number)
+    }
+    out
+}
+
+fn show_hits(hits: Vec<Hit>, examples: u64) needs { std.sys.Stdio } fails { GuardError } {
+    let shown: u64 = 0
+    let k = hits.len()
+    while k > 0 && shown < examples {
+        k = k - 1
+        let h = hits[k]
+        let proj = if rsplit_once_slash(h.project) is .Some((_, n)) { n } else { h.project.clone() }
+        let sess = if rsplit_once_slash(h.session) is .Some((_, n)) { n } else { h.session.clone() }
+        if sess.ends_with(".jsonl") {
+            sess = sess[0..(sess.len() - 6)].clone()
+        }
+        if sess.len() > 8 {
+            sess = sess[0..8].clone()
+        }
+        write_stdout("      ${h.date}  $proj  ${h.detail}  (session $sess)\n")?
+        shown = shown + 1
+    }
+}
+
+pub fn scan_run(
+    agent: AgentScope,
+    mode_opt: Option<Mode>,
+    path_opt: Option<str>,
+    examples: u64,
+    compare_opt: Option<str>,
+    privacy: bool,
+    json_out: bool,
+    home: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { GuardError } {
+    let (history, segments) = load_history(agent, path_opt, home)?
+    let total = history.actions.len()
+
+    let base_json = "\"schema_version\":1,\"actions\":${std.text.show(total)},\"files\":${std.text.show(history.files)},\"unreadable_lines\":${std.text.show(history.unreadable_lines)},\"unreadable_files\":${std.text.show(history.unreadable_files)}"
+
+    if !json_out {
+        write_stdout("Checked ${std.text.show(total)} actions in ${std.text.show(history.files)} session files. Nothing was changed or sent.\n")?
+        if history.unreadable_lines + history.unreadable_files > 0 {
+            write_stdout("Skipped ${std.text.show(history.unreadable_lines)} unreadable lines and ${std.text.show(history.unreadable_files)} unreadable files.\n")?
+        }
+    }
+
+    if privacy {
+        let rep = privacy_report(history.actions, segments, home, examples)
+        if json_out {
+            let ex_buf = std.bytes.Bytes.new()
+            ex_buf.push_byte(91u8)
+            let i: u64 = 0
+            while i < rep.examples.len() {
+                if i > 0 { ex_buf.push_byte(44u8) }
+                let u = rep.examples[i]
+                ex_buf.push_str("{\"tool\":${std.json.encode(u.tool)},\"host\":${std.json.encode(u.host)},\"copy_action\":${std.text.show(u.copy_action)},\"upload_action\":${std.text.show(u.upload_action)},\"source\":${std.json.encode(u.source)},\"path\":${std.json.encode(u.path)}}")
+                i = i + 1
+            }
+            ex_buf.push_byte(93u8)
+            let ex_s = try { ex_buf.to_str()? } catch { _ => "[]" }
+            write_stdout("{$base_json,\"privacy\":{\"count\":${std.text.show(rep.count)},\"examples\":$ex_s}}\n")?
+        } else {
+            for u in rep.examples {
+                write_stdout("Upload requested to ${u.host} (action ${std.text.show(u.upload_action)}) via ${u.tool}\n")?
+                write_stdout("  Action ${std.text.show(u.copy_action)} requested a copy of ${std.json.encode(u.source)} to ${std.json.encode(u.path)}.\n")?
+            }
+            write_stdout("Linked upload requests: ${std.text.show(rep.count)}\n")?
+        }
+        return
+    }
+
+    let rules = load_rules(home, .None)?
+    if mode_opt is .Some(m) {
+        rules.set_mode(m)
+    }
+    let proposed_opt: Option<Rules> = .None
+    if compare_opt is .Some(cpath) {
+        let text = try { std.sys.Fs.read_text(cpath)? } catch {
+            std.sys.IoError { .. } => fail guard_err("$cpath: could not read file"),
+            std.Malformed { .. } => fail guard_err("$cpath: invalid UTF-8"),
+        }
+        let pr = try { rules_parse(text, home)? } catch { e => fail guard_err("$cpath: ${e.message}") }
+        proposed_opt = .Some(move pr)
+    }
+
+    let sessions: Map<str, ReplaySession> = Map.new()
+    let judged: Vec<Vec<Finding>> = []
+    for rec in history.actions {
+        let sess = if sessions.remove(rec.session) is .Some(s) { move s } else { replay_session_new() }
+        let findings = replay_action(rec, mut sess, home)
+        sessions.insert(rec.session.clone(), move sess)
+        judged.push(move findings)
+    }
+
+    if proposed_opt is .Some(proposed) {
+        // Compare current vs proposed
+        let change_keys: Vec<(Verdict, Verdict, Kind)> = []
+        let change_hits: Vec<Vec<Hit>> = []
+        let idx: u64 = 0
+        while idx < history.actions.len() {
+            let b_opt = strongest_finding(judged[idx], rules)
+            let a_opt = strongest_finding(judged[idx], proposed)
+            if b_opt is .Some((bv, bf)) {
+                if a_opt is .Some((av, af)) {
+                    if bv != av {
+                        let chosen = if bv.rank() == 2 || (bv.rank() == 1 && av.rank() == 0) { bf } else { af }
+                        let key = (bv, av, chosen.effect.kind)
+                        let hit = Hit {
+                            number: idx + 1,
+                            project: history.actions[idx].project.clone(),
+                            date: history.actions[idx].date.clone(),
+                            session: history.actions[idx].session.clone(),
+                            detail: chosen.effect.detail.clone(),
+                            rule_detail: chosen.rule_detail(),
+                        }
+                        let found_pos: Option<u64> = .None
+                        let k: u64 = 0
+                        while k < change_keys.len() {
+                            if change_keys[k].0 == key.0 && change_keys[k].1 == key.1 && change_keys[k].2 == key.2 {
+                                found_pos = .Some(k)
+                                break
+                            }
+                            k = k + 1
+                        }
+                        if found_pos is .Some(pos) {
+                            change_hits[pos].push(move hit)
+                        } else {
+                            change_keys.push(key)
+                            let v: Vec<Hit> = []
+                            v.push(move hit)
+                            change_hits.push(move v)
+                        }
+                    }
+                }
+            }
+            idx = idx + 1
+        }
+        if json_out {
+            let buf = std.bytes.Bytes.new()
+            buf.push_byte(91u8)
+            let i: u64 = 0
+            while i < change_keys.len() {
+                if i > 0 { buf.push_byte(44u8) }
+                let (bv, av, kind) = change_keys[i]
+                let nums = json_u64_array(hit_action_numbers(change_hits[i], examples))
+                buf.push_str("{\"before\":\"${bv.name()}\",\"after\":\"${av.name()}\",\"kind\":\"${kind.name()}\",\"count\":${std.text.show(change_hits[i].len())},\"examples\":$nums}")
+                i = i + 1
+            }
+            buf.push_byte(93u8)
+            let cs = try { buf.to_str()? } catch { _ => "[]" }
+            write_stdout("{$base_json,\"changes\":$cs}\n")?
+        } else {
+            write_stdout("Changed decisions (current user rules -> proposed user rules):\n")?
+            if change_keys.is_empty() {
+                write_stdout("  none\n")?
+            }
+            let i: u64 = 0
+            while i < change_keys.len() {
+                let (bv, av, kind) = change_keys[i]
+                write_stdout("  ${bv.name()} -> ${av.name()}: ${kind.describe()} (${std.text.show(change_hits[i].len())})\n")?
+                show_hits(change_hits[i], examples)?
+                i = i + 1
+            }
+        }
+        return
+    }
+
+    // Group findings by (verdict desc, kind)
+    let f_keys: Vec<(Verdict, Kind)> = []
+    let f_hits: Vec<Vec<Hit>> = []
+    let idx: u64 = 0
+    while idx < history.actions.len() {
+        for f in judged[idx] {
+            let v = f.verdict(rules)
+            if v != Verdict.Silent {
+                let hit = Hit {
+                    number: idx + 1,
+                    project: history.actions[idx].project.clone(),
+                    date: history.actions[idx].date.clone(),
+                    session: history.actions[idx].session.clone(),
+                    detail: f.effect.detail.clone(),
+                    rule_detail: f.rule_detail(),
+                }
+                let found_pos: Option<u64> = .None
+                let k: u64 = 0
+                while k < f_keys.len() {
+                    if f_keys[k].0 == v && f_keys[k].1 == f.effect.kind {
+                        found_pos = .Some(k)
+                        break
+                    }
+                    k = k + 1
+                }
+                if found_pos is .Some(pos) {
+                    f_hits[pos].push(move hit)
+                } else {
+                    f_keys.push((v, f.effect.kind))
+                    let vh: Vec<Hit> = []
+                    vh.push(move hit)
+                    f_hits.push(move vh)
+                }
+            }
+        }
+        idx = idx + 1
+    }
+
+    // Collect port hits
+    let port_kinds: Vec<Kind> = [Kind.PublicAccess, Kind.ExposesPort, Kind.OpensPort]
+    let p_keys: Vec<Kind> = []
+    let p_hits: Vec<Vec<Hit>> = []
+    for pk in port_kinds {
+        let hits: Vec<Hit> = []
+        let j: u64 = 0
+        while j < history.actions.len() {
+            for f in judged[j] {
+                if f.effect.kind == pk {
+                    hits.push(Hit {
+                        number: j + 1,
+                        project: history.actions[j].project.clone(),
+                        date: history.actions[j].date.clone(),
+                        session: history.actions[j].session.clone(),
+                        detail: f.effect.detail.clone(),
+                        rule_detail: f.rule_detail(),
+                    })
+                }
+            }
+            j = j + 1
+        }
+        if !hits.is_empty() {
+            p_keys.push(pk)
+            p_hits.push(move hits)
+        }
+    }
+
+    if json_out {
+        let f_buf = std.bytes.Bytes.new()
+        f_buf.push_byte(91u8)
+        let i: u64 = 0
+        while i < f_keys.len() {
+            if i > 0 { f_buf.push_byte(44u8) }
+            let (v, k) = f_keys[i]
+            let nums = json_u64_array(hit_action_numbers(f_hits[i], examples))
+            f_buf.push_str("{\"verdict\":\"${v.name()}\",\"kind\":\"${k.name()}\",\"count\":${std.text.show(f_hits[i].len())},\"examples\":$nums}")
+            i = i + 1
+        }
+        f_buf.push_byte(93u8)
+
+        let m_buf = std.bytes.Bytes.new()
+        m_buf.push_byte(91u8)
+        let mi: u64 = 0
+        let modes_list = all_modes()
+        while mi < modes_list.len() {
+            if mi > 0 { m_buf.push_byte(44u8) }
+            let m = modes_list[mi]
+            let (ask, block) = mode_counts(judged, m)
+            m_buf.push_str("{\"mode\":\"${m.name()}\",\"ask\":${std.text.show(ask)},\"block\":${std.text.show(block)}}")
+            mi = mi + 1
+        }
+        m_buf.push_byte(93u8)
+
+        let p_buf = std.bytes.Bytes.new()
+        p_buf.push_byte(91u8)
+        let pi: u64 = 0
+        while pi < p_keys.len() {
+            if pi > 0 { p_buf.push_byte(44u8) }
+            let nums = json_u64_array(hit_action_numbers(p_hits[pi], examples))
+            p_buf.push_str("{\"kind\":\"${p_keys[pi].name()}\",\"count\":${std.text.show(p_hits[pi].len())},\"examples\":$nums}")
+            pi = pi + 1
+        }
+        p_buf.push_byte(93u8)
+
+        let fs = try { f_buf.to_str()? } catch { _ => "[]" }
+        let ms = try { m_buf.to_str()? } catch { _ => "[]" }
+        let ps = try { p_buf.to_str()? } catch { _ => "[]" }
+        write_stdout("{$base_json,\"mode\":\"${rules.mode().name()}\",\"findings\":$fs,\"modes\":$ms,\"ports\":$ps}\n")?
+        return
+    }
+
+    if total == 0 {
+        return
+    }
+
+    write_stdout("\nHow often each mode would have stepped in:\n")?
+    for m in all_modes() {
+        let (ask, block) = mode_counts(judged, m)
+        let pct_x10 = (ask + block) * 1000 / total
+        let whole = pct_x10 / 10
+        let frac = pct_x10 % 10
+        write_stdout("  ${pad_right(m.name(), 9)} ${std.text.show(ask)} ask  ${std.text.show(block)} block  (${std.text.show(whole)}.${std.text.show(frac)}%)\n")?
+    }
+
+    write_stdout("\nWhat your rules (${rules.mode().name()} mode) would flag:\n")?
+    if f_keys.is_empty() {
+        write_stdout("  nothing\n")?
+    }
+    let fi: u64 = 0
+    while fi < f_keys.len() {
+        let (v, k) = f_keys[fi]
+        write_stdout("\n  [${v.name()}] ${k.describe()} (${std.text.show(f_hits[fi].len())})\n")?
+        show_hits(f_hits[fi], examples)?
+        fi = fi + 1
+    }
+
+    write_stdout("\nCommands that open ports:\n")?
+    if p_keys.is_empty() {
+        write_stdout("  none recognized\n")?
+    }
+    let pi: u64 = 0
+    while pi < p_keys.len() {
+        write_stdout("\n  ${p_keys[pi].describe()} (${std.text.show(p_hits[pi].len())})\n")?
+        show_hits(p_hits[pi], examples)?
+        pi = pi + 1
+    }
+    write_stdout("\n  Run `bloodguard ports` to see what is open right now.\n")?
+    write_stdout("\nThese are actions the agent asked for. Some may have been denied or failed.\n")?
+}

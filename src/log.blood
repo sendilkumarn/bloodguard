@@ -1,0 +1,148 @@
+namespace bloodguard
+
+const LOG_MAX_SIZE: u64 = 5242880 // 5 MiB
+
+pub fn log_path(home: str) -> str {
+    "$home/.local/state/bloodguard/decisions.jsonl"
+}
+
+fn pad2(n: u64) -> str {
+    let s = std.text.show(n)
+    if n < 10 { "0$s" } else { s }
+}
+
+pub fn pad4(n: u64) -> str {
+    let s = std.text.show(n)
+    if n < 10 { "000$s" }
+    else if n < 100 { "00$s" }
+    else if n < 1000 { "0$s" }
+    else { s }
+}
+
+/// Formats Unix seconds as `YYYY-MM-DD HH:MM UTC`.
+pub fn format_utc(seconds: u64) -> str {
+    let days = seconds / 86400
+    let rest = seconds % 86400
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1u64 } else { 0u64 })
+    let hh = rest / 3600
+    let mm = (rest % 3600) / 60
+    "${pad4(year)}-${pad2(month)}-${pad2(day)} ${pad2(hh)}:${pad2(mm)} UTC"
+}
+
+pub fn log_rotate_if_needed(path: str, old_path: str, max_size: u64) needs { std.sys.Fs } {
+    let st_len: u64 = try {
+        let st = std.sys.Fs.stat(path)?
+        st.len
+    } catch { _ => 0u64 }
+    if st_len > max_size {
+        let _ = try { std.sys.Fs.rename(path, old_path)? } catch { _ => () }
+    }
+}
+
+pub fn log_record(home: str, session: str, project: str, decision: Decision) needs { std.sys.Fs, std.sys.Clock } fails { GuardError } {
+    let path = log_path(home)
+    if rsplit_once_slash(path) is .Some((dir, _)) {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail guard_err("mkdir $dir: $e") }
+    }
+    log_rotate_if_needed(path, "$home/.local/state/bloodguard/decisions.old.jsonl", LOG_MAX_SIZE)
+
+    let now_ns = std.sys.Clock.wall().ns
+    let secs: u64 = if now_ns > 0i64 { (now_ns / 1000000000i64).to_u64() } else { 0u64 }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"time\":")
+    buf.push_u64(secs)
+    buf.push_str(",\"session\":")
+    buf.push_str(std.json.encode(session))
+    buf.push_str(",\"project\":")
+    buf.push_str(std.json.encode(project))
+    buf.push_str(",\"verdict\":")
+    buf.push_str(std.json.encode(decision.verdict.name()))
+    buf.push_str(",\"effects\":[")
+    let i: u64 = 0
+    while i < decision.reasons.len() {
+        if i > 0 { buf.push_byte(44u8) }
+        let e = decision.reasons[i].effect
+        buf.push_str("{\"kind\":")
+        buf.push_str(std.json.encode(e.kind.name()))
+        buf.push_str(",\"detail\":")
+        buf.push_str(std.json.encode(e.detail))
+        buf.push_byte(125u8)
+        i = i + 1
+    }
+    buf.push_str("]}\n")
+    let line = try { buf.to_str()? } catch { _ => "" }
+
+    let existing = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    let combined = "$existing$line"
+    try { std.sys.Fs.write(path, std.bytes.of_str(combined))? } catch { e => fail guard_err("write $path: $e") }
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(s)
+    let rem = width - s.len()
+    let i: u64 = 0
+    while i < rem {
+        out.push_byte(32u8)
+        i = i + 1
+    }
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
+pub fn log_show(home: str, number: u64) needs { std.sys.Fs, std.sys.Stdio } fails { GuardError } {
+    let path = log_path(home)
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists {
+        write_stdout("Nothing has been asked about or blocked yet.\n")?
+        return
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail guard_err("$path: could not read file"),
+        std.Malformed { .. } => fail guard_err("$path: invalid UTF-8"),
+    }
+    let lines = text.lines()
+    let i = lines.len()
+    let keep = number
+    while i > 0 && keep > 0 {
+        i = i - 1
+        keep = keep - 1
+    }
+    while i < lines.len() {
+        let line = lines[i]
+        i = i + 1
+        if line.is_empty() { continue }
+        let entry = try { std.json.Value.parse(line)? } catch { _ => continue }
+        let secs: u64 = if entry.get_view("time") is .Some(tv) { tv.as_u64() ?? 0u64 } else { 0u64 }
+        let verdict = json_str_field(entry, "verdict") ?? ""
+        let proj_raw = json_str_field(entry, "project") ?? ""
+        let proj = if rsplit_once_slash(proj_raw) is .Some((_, n)) { n } else { proj_raw }
+        let eff_strs: Vec<str> = []
+        if entry.get_view("effects") is .Some(arr) {
+            if arr.is_array() {
+                let k: u64 = 0
+                while k < arr.len() {
+                    if arr.at_view(k) is .Some(ev) {
+                        let kind = if ev.get_view("kind") is .Some(kv) { kv.as_str() ?? "" } else { "" }
+                        let detail = if ev.get_view("detail") is .Some(dv) { dv.as_str() ?? "" } else { "" }
+                        eff_strs.push("$kind: $detail")
+                    }
+                    k = k + 1
+                }
+            }
+        }
+        let joined = std.text.join(eff_strs, "; ")
+        write_stdout("${format_utc(secs)}  ${pad_right(verdict, 5)}  $proj  $joined\n")?
+    }
+}

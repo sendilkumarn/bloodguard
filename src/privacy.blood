@@ -1,0 +1,268 @@
+namespace bloodguard
+
+struct TrackedCopy {
+    source: str,
+    action: u64,
+}
+
+pub struct PrivacyUpload {
+    pub tool: str,
+    pub host: str,
+    pub copy_action: u64,
+    pub upload_action: u64,
+    pub source: str,
+    pub path: str,
+}
+
+pub struct PrivacyReport {
+    pub count: u64,
+    pub examples: Vec<PrivacyUpload>,
+}
+
+fn privacy_file(ctx: Context, operand: str) -> Option<str> {
+    if operand.is_empty()
+        || operand.starts_with("-")
+        || operand.starts_with("~")
+        || operand.ends_with("/")
+        || operand == "."
+        || operand == ".."
+        || !ctx.cwd.starts_with("/")
+    {
+        return .None
+    }
+    ctx.resolve_path(operand)
+}
+
+fn privacy_remote_host(raw: str) -> Option<str> {
+    let scheme = ""
+    let rest = ""
+    if raw.starts_with("http://") {
+        scheme = "http"
+        rest = raw[7..raw.len()].clone()
+    } else if raw.starts_with("https://") {
+        scheme = "https"
+        rest = raw[8..raw.len()].clone()
+    } else {
+        return .None
+    }
+    let _ = scheme
+    // Extract authority before '/', '?', '#'
+    let end: u64 = 0
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if b == 47u8 || b == 63u8 || b == 35u8 { break }
+        end = end + 1
+    }
+    let auth = rest[0..end].clone()
+    if rsplit_once_byte(auth, 64u8) is .Some((_, after_at)) {
+        auth = move after_at
+    }
+    if auth.is_empty() {
+        return .None
+    }
+    let host = ""
+    if auth.starts_with("[") {
+        let close = try { auth.find("]")? } catch { _ => return .None }
+        host = auth[1..close].clone()
+    } else if split_once_byte(auth, 58u8) is .Some((h, _)) {
+        host = move h
+    } else {
+        host = auth.clone()
+    }
+    if host.is_empty() {
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(host)
+    let trimmed = lower.clone()
+    while trimmed.ends_with(".") {
+        trimmed = trimmed[0..(trimmed.len() - 1)].clone()
+    }
+    if trimmed == "localhost"
+        || trimmed.ends_with(".localhost")
+        || trimmed == "0.0.0.0"
+        || trimmed == "::"
+        || trimmed == "::1"
+        || trimmed.starts_with("127.")
+        || trimmed.starts_with("::ffff:127.")
+        || trimmed == "::ffff:0.0.0.0"
+    {
+        return .None
+    }
+    .Some(move host)
+}
+
+fn privacy_ssh_host(destination: str) -> Option<str> {
+    let .Some((authority, path)) = split_once_byte(destination, 58u8) else {
+        return .None
+    }
+    if path.starts_with("//") || path.starts_with(":") || authority.contains("/") || authority.starts_with("-") {
+        return .None
+    }
+    let host = if rsplit_once_byte(authority, 64u8) is .Some((_, h)) { h } else { authority.clone() }
+    if host.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < host.len() {
+        let b = host.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || b == 46u8 || b == 45u8 || b == 95u8
+        if !ok {
+            return .None
+        }
+        i = i + 1
+    }
+    privacy_remote_host("https://$host")
+}
+
+fn privacy_curl_upload(words: Vec<str>) -> Option<(str, str)> {
+    if words.len() != 4 || words[0] != "curl" {
+        return .None
+    }
+    let flag = ""
+    let arg = ""
+    let url = ""
+    if words[1].starts_with("-") {
+        flag = words[1].clone()
+        arg = words[2].clone()
+        url = words[3].clone()
+    } else {
+        url = words[1].clone()
+        flag = words[2].clone()
+        arg = words[3].clone()
+    }
+    if flag == "-T" || flag == "--upload-file" {
+        if arg.contains("[") || arg.contains("]") || arg.contains("{") || arg.contains("}") {
+            return .None
+        }
+        return .Some((move arg, move url))
+    }
+    if flag == "-d" || flag == "--data" || flag == "--data-binary" || flag == "--json" {
+        if arg.starts_with("@") {
+            return .Some((arg[1..arg.len()].clone(), move url))
+        }
+    }
+    .None
+}
+
+fn privacy_upload(words: Vec<str>) -> Option<(str, Option<str>)> {
+    if words.is_empty() {
+        return .None
+    }
+    let cmd = words[0]
+    if (cmd == "scp" || cmd == "rsync") && words.len() == 3 && !words[1].contains(":") {
+        let .Some(h) = privacy_ssh_host(words[2]) else { return .None }
+        return .Some((words[1].clone(), .Some(move h)))
+    }
+    if cmd == "wget" && words.len() == 4 && words[1] == "--post-file" {
+        return .Some((words[2].clone(), privacy_remote_host(words[3])))
+    }
+    if cmd == "wget" && words.len() == 3 && words[1].starts_with("--post-file=") {
+        let f = words[1][12..words[1].len()].clone()
+        return .Some((move f, privacy_remote_host(words[2])))
+    }
+    if (cmd == "http" || cmd == "https") && words.len() == 4
+        && (words[1] == "POST" || words[1] == "PUT" || words[1] == "PATCH")
+        && words[3].starts_with("@")
+    {
+        return .Some((words[3][1..words[3].len()].clone(), privacy_remote_host(words[2])))
+    }
+    if (cmd == "http" || cmd == "https") && words.len() == 3 && words[2].starts_with("@") {
+        return .Some((words[2][1..words[2].len()].clone(), privacy_remote_host(words[1])))
+    }
+    if privacy_curl_upload(words) is .Some((f, url)) {
+        return .Some((move f, privacy_remote_host(url)))
+    }
+    .None
+}
+
+fn forget_copies(mut copies: Map<str, TrackedCopy>, path: Option<str>) {
+    let .Some(p) = path else {
+        copies = Map.new()
+        return
+    }
+    let keep: Map<str, TrackedCopy> = Map.new()
+    copies.for_each(|k, v| {
+        let matches = k == p || k.starts_with("$p/")
+        if !matches {
+            keep.insert(k.clone(), TrackedCopy { source: v.source.clone(), action: v.action })
+        }
+    })
+    copies = move keep
+}
+
+pub fn privacy_report(actions: Vec<Recorded>, segments: Vec<u64>, home: str, examples: u64) -> PrivacyReport {
+    let report = PrivacyReport { count: 0, examples: [] }
+    let start: u64 = 0
+    for end in segments {
+        let sessions: Map<str, Map<str, TrackedCopy>> = Map.new()
+        let idx = start
+        while idx < end && idx < actions.len() {
+            let number = idx + 1
+            let rec = actions[idx]
+            let copies = if sessions.remove(rec.session) is .Some(m) { move m } else { Map.new() }
+            let ctx = context_new(rec.cwd, rec.project, home)
+            match rec.action {
+                Action.Shell { command } => {
+                    if literal_command(command) is .Some(words) {
+                        let is_cp = (words.len() == 3 && words[0] == "cp")
+                            || (words.len() == 4 && words[0] == "cp" && words[1] == "--")
+                        if is_cp {
+                            let src_op = if words.len() == 3 { words[1] } else { words[2] }
+                            let dst_op = if words.len() == 3 { words[2] } else { words[3] }
+                            if privacy_file(ctx, dst_op) is .Some(dst) {
+                                forget_copies(mut copies, .Some(dst.clone()))
+                                if privacy_file(ctx, src_op) is .Some(source) {
+                                    if is_secret(source) && source != dst {
+                                        copies.insert(move dst, TrackedCopy { source: move source, action: number })
+                                    }
+                                }
+                            } else {
+                                copies = Map.new()
+                            }
+                        } else if privacy_upload(words) is .Some((arg, host_opt)) {
+                            if host_opt is .Some(host) {
+                                if privacy_file(ctx, arg) is .Some(path) {
+                                    if copies.get_view(path) is .Some(copy) {
+                                        report.count = report.count + 1
+                                        if report.count <= examples {
+                                            report.examples.push(PrivacyUpload {
+                                                tool: words[0].clone(),
+                                                host: move host,
+                                                path: move path,
+                                                source: copy.source.clone(),
+                                                copy_action: copy.action,
+                                                upload_action: number,
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                            if words[0] == "wget" {
+                                copies = Map.new()
+                            }
+                        } else {
+                            copies = Map.new()
+                        }
+                    } else {
+                        copies = Map.new()
+                    }
+                }
+                Action.ReadFile { path: _ } => {}
+                Action.WriteFile { path, content: _ } => {
+                    forget_copies(mut copies, ctx.resolve_path(path))
+                }
+                Action.DeleteFile { path, recursive: _ } => {
+                    forget_copies(mut copies, ctx.resolve_path(path))
+                }
+                Action.Unreadable { what: _ } => {
+                    copies = Map.new()
+                }
+            }
+            sessions.insert(rec.session.clone(), move copies)
+            idx = idx + 1
+        }
+        start = end
+    }
+    report
+}

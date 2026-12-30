@@ -1,0 +1,473 @@
+namespace bloodguard
+
+@derive(Copy, Eq)
+enum Reach {
+    Local,
+    Everywhere,
+}
+
+fn str_vec_contains(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn vec_slice_from(xs: Vec<str>, start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        i = i + 1
+    }
+    out
+}
+
+fn is_port_str(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let n = try { std.num.parse_u64(s)? } catch { _ => 70000u64 }
+    n <= 65535u64
+}
+
+fn is_local_host(host: str) -> bool {
+    host == "localhost" || host == "::1" || host == "[::1]" || host.starts_with("127.")
+}
+
+fn rsplit_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let i = s.len()
+    while i > 0 {
+        i = i - 1
+        if s.byte(i) == sep {
+            return .Some((s[0..i].clone(), s[(i + 1)..s.len()].clone()))
+        }
+    }
+    .None
+}
+
+fn split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == sep {
+            return .Some((s[0..i].clone(), s[(i + 1)..s.len()].clone()))
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn split_address(s: str) -> (Option<str>, Option<str>) {
+    if rsplit_once_byte(s, 58u8) is .Some((host, port)) {
+        if host.is_empty() {
+            (.Some("0.0.0.0"), .Some(move port))
+        } else {
+            (.Some(move host), .Some(move port))
+        }
+    } else if is_port_str(s) {
+        (.None, .Some(s.clone()))
+    } else {
+        (.Some(s.clone()), .None)
+    }
+}
+
+fn net_option(args: Vec<str>, names: Vec<str>) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if str_vec_contains(names, a) {
+            if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                return .Some(args[i + 1].clone())
+            }
+        }
+        if split_once_byte(a, 61u8) is .Some((k, v)) {
+            if str_vec_contains(names, k) {
+                return .Some(move v)
+            }
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn net_listen(mut sh: Shell, what: str, host: Option<str>, port: str, default: Reach) {
+    let local = if host is .Some(h) {
+        is_local_host(h)
+    } else {
+        default == Reach.Local
+    }
+    let kind = if local { Kind.OpensPort } else { Kind.ExposesPort }
+    let p = if contains_hole(port) { "unknown" } else { port.clone() }
+    sh.add(kind, "$what, port $p")
+}
+
+fn net_known_server(name: str, sub: str) -> Option<(str, Reach)> {
+    if (name == "uvicorn" || name == "hypercorn" || name == "gunicorn" || name == "granian") && !sub.is_empty() {
+        return .Some(("8000", Reach.Local))
+    }
+    if name == "flask" && sub == "run" { return .Some(("5000", Reach.Local)) }
+    if name == "fastapi" && sub == "dev" { return .Some(("8000", Reach.Local)) }
+    if name == "fastapi" && sub == "run" { return .Some(("8000", Reach.Everywhere)) }
+    if name == "vite" && (sub == "" || sub == "dev" || sub == "serve" || sub == "preview") {
+        return .Some(("5173", Reach.Local))
+    }
+    if name == "next" && (sub == "dev" || sub == "start") { return .Some(("3000", Reach.Everywhere)) }
+    if (name == "astro" || name == "nuxt" || name == "ng" || name == "webpack" || name == "jekyll" || name == "remix")
+        && (sub == "dev" || sub == "serve" || sub == "preview")
+    {
+        return .Some(("its default", Reach.Local))
+    }
+    if name == "hugo" && (sub == "server" || sub == "serve") { return .Some(("1313", Reach.Local)) }
+    if name == "http-server" || name == "live-server" { return .Some(("8080", Reach.Everywhere)) }
+    if name == "serve" { return .Some(("3000", Reach.Everywhere)) }
+    if name == "streamlit" && sub == "run" { return .Some(("8501", Reach.Everywhere)) }
+    if (name == "jupyter" && (sub == "lab" || sub == "notebook" || sub == "server"))
+        || name == "jupyter-lab" || name == "jupyter-notebook"
+    {
+        return .Some(("8888", Reach.Local))
+    }
+    if name == "tensorboard" { return .Some(("6006", Reach.Local)) }
+    if name == "mlflow" && (sub == "ui" || sub == "server") { return .Some(("5000", Reach.Local)) }
+    if name == "ollama" && sub == "serve" { return .Some(("11434", Reach.Local)) }
+    if name == "redis-server" { return .Some(("6379", Reach.Local)) }
+    .None
+}
+
+fn net_server(mut sh: Shell, name: str, args: Vec<str>, port: str, default: Reach) {
+    let bind_flags: Vec<str> = ["--bind", "-b"]
+    let bind = net_option(args, bind_flags)
+    if bind is .Some(b) {
+        if b.starts_with("unix:") {
+            return
+        }
+    }
+    let bind_host: Option<str> = .None
+    let bind_port: Option<str> = .None
+    if bind is .Some(b) {
+        let (bh, bp) = split_address(b)
+        bind_host = move bh
+        bind_port = move bp
+    }
+    let host_flags: Vec<str> = ["--host", "-H", "--hostname", "--ip", "--address"]
+    let host = net_option(args, host_flags)
+    if host.is_none() {
+        host = move bind_host
+    }
+    let port_flags: Vec<str> = ["--port", "-p", "-l"]
+    let chosen_port = net_option(args, port_flags)
+    if chosen_port.is_none() {
+        chosen_port = move bind_port
+    }
+    let final_port = chosen_port ?? port.clone()
+    let bare = host.is_none() && str_vec_contains(args, "--host")
+    let def_reach = if bare { Reach.Everywhere } else { default }
+    net_listen(mut sh, name, host, final_port, def_reach)
+}
+
+fn net_generic(mut sh: Shell, name: str, args: Vec<str>) {
+    if is_ordinary(name) {
+        return
+    }
+    for a in args {
+        let val = if rsplit_once_byte(a, 61u8) is .Some((_, v)) { v } else { a.clone() }
+        if val == "0.0.0.0" || val.starts_with("0.0.0.0:") || val.starts_with("[::]:") {
+            sh.add(Kind.ExposesPort, "$name, told to listen on 0.0.0.0")
+            return
+        }
+    }
+}
+
+fn net_ssh(mut sh: Shell, args: Vec<str>) {
+    let has_r = has_flag(args, 82u8, "-R") // 'R'
+    if !has_r {
+        for a in args {
+            if a.starts_with("-R") {
+                has_r = true
+                break
+            }
+        }
+    }
+    if has_r {
+        sh.add(Kind.PublicAccess, "ssh -R, reachable from the other machine")
+    }
+    let flags: Vec<str> = ["-L", "-D"]
+    for flag in flags {
+        let spec_opt: Option<str> = .None
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i].starts_with(flag) {
+                if args[i].len() > 2 {
+                    spec_opt = .Some(args[i][2..args[i].len()].clone())
+                } else if i + 1 < args.len() {
+                    spec_opt = .Some(args[i + 1].clone())
+                }
+                break
+            }
+            i = i + 1
+        }
+        if spec_opt is .Some(spec) {
+            let parts = spec.split(":")
+            let expected: u64 = if flag == "-L" { 4u64 } else { 2u64 }
+            let has_addr = parts.len() == expected
+            let host: Option<str> = if has_addr { .Some(parts[0].clone()) } else { .None }
+            let pidx: u64 = if has_addr { 1u64 } else { 0u64 }
+            let port = if pidx < parts.len() { parts[pidx].clone() } else { "?" }
+            let def_reach = if str_vec_contains(args, "-g") { Reach.Everywhere } else { Reach.Local }
+            net_listen(mut sh, "ssh forward", host, port, def_reach)
+        }
+    }
+}
+
+fn net_publish(mut sh: Shell, name: str, args: Vec<str>) {
+    let net_flags: Vec<str> = ["--network", "--net"]
+    if net_option(args, net_flags) is .Some(nv) {
+        if nv == "host" {
+            sh.add(Kind.ExposesPort, "$name, sharing this machine's network")
+        }
+    }
+    if str_vec_contains(args, "-P") || str_vec_contains(args, "--publish-all") {
+        sh.add(Kind.ExposesPort, "$name, all of the image's ports")
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        let spec_opt: Option<str> = .None
+        if a == "-p" || a == "--publish" {
+            if i + 1 < args.len() {
+                spec_opt = .Some(args[i + 1].clone())
+            }
+        } else if a.starts_with("--publish=") {
+            spec_opt = .Some(a[10..a.len()].clone())
+        } else if a.starts_with("-p") && a.len() > 2 && a.byte(2) >= 48u8 && a.byte(2) <= 57u8 {
+            spec_opt = .Some(a[2..a.len()].clone())
+        }
+        if spec_opt is .Some(spec) {
+            // [address:]host_port:container_port
+            let parts = spec.split(":")
+            let n = parts.len()
+            let host: Option<str> = .None
+            let port = "random"
+            if n >= 3 {
+                // Join everything before the last two colons as host (handles IPv6 like [::1]:80:80)
+                let hparts: Vec<str> = []
+                let k: u64 = 0
+                while k < n - 2 {
+                    hparts.push(parts[k].clone())
+                    k = k + 1
+                }
+                host = .Some(std.text.join(hparts, ":"))
+                port = parts[n - 2].clone()
+            } else if n == 2 {
+                port = parts[0].clone()
+            }
+            net_listen(mut sh, name, host, port, Reach.Everywhere)
+        }
+        i = i + 1
+    }
+}
+
+pub fn net_inspect(mut sh: Shell, name: str, args: Vec<str>) {
+    for a in args {
+        if a == "--help" || a == "--version" {
+            return
+        }
+    }
+    let ops = cmd_operands(args)
+    let sub = if !ops.is_empty() { ops[0].clone() } else { "" }
+
+    if name.starts_with("python") {
+        let m_idx: Option<u64> = .None
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "-m" {
+                m_idx = .Some(i)
+                break
+            }
+            i = i + 1
+        }
+        if m_idx is .Some(at) {
+            if at + 1 < args.len() {
+                let module = args[at + 1].clone()
+                let rest = vec_slice_from(args, at + 2)
+                if module == "http.server" {
+                    let port = "8000"
+                    for r in rest {
+                        if is_port_str(r) {
+                            port = r.clone()
+                            break
+                        }
+                    }
+                    let bflags: Vec<str> = ["--bind", "-b"]
+                    let bind = net_option(rest, bflags)
+                    net_listen(mut sh, "http.server", bind, port, Reach.Everywhere)
+                } else {
+                    net_inspect(mut sh, module, rest)
+                }
+            }
+        } else if ops.len() >= 2 && ops[0].ends_with("manage.py") && ops[1] == "runserver" {
+            let addr = if ops.len() >= 3 { ops[2].clone() } else { "8000" }
+            let (host, port) = split_address(addr)
+            net_listen(mut sh, "runserver", host, port ?? "8000", Reach.Local)
+        } else {
+            net_generic(mut sh, name, args)
+        }
+        return
+    }
+
+    if (name == "ngrok" || name == "localtunnel" || name == "lt" || name == "bore" || name == "zrok") && !args.is_empty() {
+        sh.add(Kind.PublicAccess, "$name tunnel")
+        return
+    }
+    if name == "cloudflared" && str_vec_contains(ops, "tunnel") {
+        sh.add(Kind.PublicAccess, "cloudflared tunnel")
+        return
+    }
+    if name == "tailscale" && sub == "funnel" {
+        sh.add(Kind.PublicAccess, "tailscale funnel")
+        return
+    }
+    if name == "tailscale" && sub == "serve" {
+        sh.add(Kind.ExposesPort, "tailscale serve")
+        return
+    }
+    if name == "ssh" || name == "autossh" {
+        net_ssh(mut sh, args)
+        return
+    }
+    if name == "ufw" && (sub == "allow" || sub == "disable" || sub == "reset") {
+        let joined = std.text.join(ops, " ")
+        sh.add(Kind.PublicAccess, "ufw $joined")
+        return
+    }
+    if name == "iptables" || name == "ip6tables" {
+        let opens = str_vec_contains(args, "ACCEPT")
+            && (str_vec_contains(args, "-A") || str_vec_contains(args, "-I") || str_vec_contains(args, "-P"))
+        if opens || str_vec_contains(args, "-F") || str_vec_contains(args, "--flush") {
+            sh.add(Kind.PublicAccess, "$name rule change")
+        }
+        return
+    }
+    if name == "firewall-cmd" {
+        for a in args {
+            if a.starts_with("--add-") {
+                sh.add(Kind.PublicAccess, "firewall-cmd rule change")
+                return
+            }
+        }
+        return
+    }
+    if name == "aws" && str_vec_contains(ops, "authorize-security-group-ingress") {
+        sh.add(Kind.PublicAccess, "aws security group opened")
+        return
+    }
+    if name == "gcloud" && str_vec_contains(ops, "firewall-rules") && str_vec_contains(ops, "create") {
+        sh.add(Kind.PublicAccess, "gcloud firewall rule")
+        return
+    }
+    if (name == "nc" || name == "ncat" || name == "netcat") && has_flag(args, 108u8, "--listen") {
+        let pflags: Vec<str> = ["-p", "--source-port"]
+        let port = net_option(args, pflags)
+        if port.is_none() {
+            let k = ops.len()
+            while k > 0 {
+                k = k - 1
+                if is_port_str(ops[k]) {
+                    port = .Some(ops[k].clone())
+                    break
+                }
+            }
+        }
+        let host: Option<str> = .None
+        for o in ops {
+            if !is_port_str(o) {
+                host = .Some(o.clone())
+                break
+            }
+        }
+        net_listen(mut sh, name, host, port ?? "?", Reach.Everywhere)
+        return
+    }
+    if name == "socat" {
+        for a in args {
+            let lower = std.text.ascii_lower_str(a)
+            if lower.contains("-listen:") && !lower.starts_with("unix") {
+                let port = "?"
+                if split_once_byte(a, 58u8) is .Some((_, after_colon)) {
+                    port = if split_once_byte(after_colon, 44u8) is .Some((p, _)) { p } else { after_colon }
+                }
+                let host: Option<str> = .None
+                if try { a.find("bind=")? } catch { _ => 999999999u64 } < a.len() {
+                    let idx = try { a.find("bind=")? } catch { _ => 0u64 }
+                    let after = a[(idx + 5)..a.len()]
+                    host = .Some(if split_once_byte(after, 44u8) is .Some((h, _)) { h } else { after.clone() })
+                }
+                net_listen(mut sh, "socat", host, port, Reach.Everywhere)
+            }
+        }
+        return
+    }
+    if (name == "docker" || name == "podman") && (sub == "run" || sub == "create") {
+        net_publish(mut sh, name, args)
+        return
+    }
+    if (name == "docker" || name == "podman") && sub == "compose" && str_vec_contains(ops, "up") {
+        sh.add(Kind.OpensPort, "any ports in the compose file")
+        return
+    }
+    if (name == "docker-compose" || name == "podman-compose") && sub == "up" {
+        sh.add(Kind.OpensPort, "any ports in the compose file")
+        return
+    }
+    if (name == "kubectl" || name == "oc") && str_vec_contains(ops, "port-forward") {
+        let port = "?"
+        if !ops.is_empty() {
+            let last = ops[ops.len() - 1]
+            port = if split_once_byte(last, 58u8) is .Some((p, _)) { p } else { last.clone() }
+        }
+        let aflags: Vec<str> = ["--address"]
+        net_listen(mut sh, "port-forward", net_option(args, aflags), port, Reach.Local)
+        return
+    }
+    if name == "php" {
+        let sflags: Vec<str> = ["-S"]
+        if net_option(args, sflags) is .Some(addr) {
+            let (host, port) = split_address(addr)
+            net_listen(mut sh, "php", host, port ?? "?", Reach.Local)
+            return
+        }
+    }
+    if name == "npm" || name == "pnpm" || name == "yarn" || name == "bun" {
+        let script = if sub == "run" && ops.len() >= 2 { ops[1].clone() } else { sub.clone() }
+        if script == "dev" || script == "start" || script == "serve" || script == "preview" {
+            net_server(mut sh, "$name $script", args, "its default", Reach.Local)
+        }
+        return
+    }
+    if net_known_server(name, sub) is .Some((port, default)) {
+        net_server(mut sh, name, args, port, default)
+    } else {
+        net_generic(mut sh, name, args)
+    }
+}
+
+pub fn net_inspect_code(mut sh: Shell, name: str, code: str) {
+    if code.contains("\"0.0.0.0\"")
+        || code.contains("'0.0.0.0'")
+        || code.contains("HTTPServer((\"\"")
+        || code.contains("HTTPServer((''")
+        || code.contains(".bind((\"\"")
+        || code.contains(".bind((''")
+    {
+        sh.add(Kind.ExposesPort, "$name code listening on every interface")
+    } else if code.contains("HTTPServer((")
+        || code.contains("app.run(")
+        || code.contains("uvicorn.run(")
+        || code.contains(".serve_forever(")
+        || code.contains("createServer(")
+        || code.contains("app.listen(")
+    {
+        sh.add(Kind.OpensPort, "$name code that starts a server")
+    }
+}

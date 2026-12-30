@@ -1,0 +1,35 @@
+namespace bloodguard
+
+test "worktrees: discovers main checkout and valid linked worktrees, ignores bogus ones" {
+    provide { std.sys.MemFs() } {
+        // Set up main repo at /repo with a valid linked worktree /repo-wt and a spoofed /repo-fake
+        std.sys.Fs.make_dir_all("/repo/.git/worktrees/wt")?
+        std.sys.Fs.make_dir_all("/repo/.git/worktrees/fake")?
+        std.sys.Fs.make_dir_all("/repo-wt")?
+        std.sys.Fs.make_dir_all("/repo-fake")?
+
+        std.sys.Fs.write("/repo/.git/worktrees/wt/gitdir", std.bytes.of_str("/repo-wt/.git\n"))?
+        std.sys.Fs.write("/repo-wt/.git", std.bytes.of_str("gitdir: /repo/.git/worktrees/wt\n"))?
+
+        // Spoofed worktree does not point back to /repo/.git/worktrees/fake
+        std.sys.Fs.write("/repo/.git/worktrees/fake/gitdir", std.bytes.of_str("/repo-fake/.git\n"))?
+        std.sys.Fs.write("/repo-fake/.git", std.bytes.of_str("gitdir: /somewhere/else\n"))?
+
+        // From main repo (or subdir)
+        std.sys.Fs.make_dir_all("/repo/src")?
+        let from_main = find_worktrees("/repo/src")
+        assert from_main.len() == 2
+        assert from_main[0] == "/repo"
+        assert from_main[1] == "/repo-wt"
+
+        // From linked worktree
+        let from_wt = find_worktrees("/repo-wt")
+        assert from_wt.len() == 2
+        assert from_wt[0] == "/repo"
+        assert from_wt[1] == "/repo-wt"
+
+        // Outside any git repo
+        std.sys.Fs.make_dir_all("/other")?
+        assert find_worktrees("/other").is_empty()
+    }
+}

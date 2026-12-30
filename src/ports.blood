@@ -1,0 +1,192 @@
+namespace bloodguard
+
+@derive(Copy, Eq, Hash)
+pub enum AgentOrigin {
+    Itself,
+    Child,
+    LeftRunning,
+}
+
+pub fn AgentOrigin.name(a: AgentOrigin) -> str {
+    match a {
+        AgentOrigin.Itself => "itself",
+        AgentOrigin.Child => "child",
+        AgentOrigin.LeftRunning => "left_running",
+    }
+}
+
+@derive(Eq)
+pub struct PortProcess {
+    pub pid: u64,
+    pub name: str,
+    pub agent: Option<AgentOrigin>,
+}
+
+@derive(Eq)
+pub struct OpenPort {
+    pub address: str,
+    pub port: u64,
+    pub exposed: bool,
+    pub process: Option<PortProcess>,
+}
+
+@derive(Copy)
+pub struct ProcInfo {
+    pub parent: u64,
+    pub is_agent: bool,
+}
+
+pub fn is_agent_program(name: str, path: str) -> bool {
+    name == "claude" || name == "codex" || name == "agy" || name == "antigravity"
+        || path.contains("/claude/versions/")
+        || path.ends_with("/claude")
+        || path.ends_with("/codex")
+        || path.ends_with("/agy")
+        || path.ends_with("/antigravity")
+}
+
+pub fn normalize_ip(address: str) -> str {
+    let lower = std.text.ascii_lower_str(address)
+    if lower.starts_with("::ffff:") {
+        let rest = lower[7..lower.len()].clone()
+        if rest.contains(".") {
+            return rest
+        }
+    }
+    address.clone()
+}
+
+pub fn is_loopback_ip(ip: str) -> bool {
+    ip == "::1" || ip == "127.0.0.1" || ip.starts_with("127.")
+}
+
+pub fn make_open_port(address: str, port: u64, move process: Option<PortProcess>) -> OpenPort {
+    let mapped = normalize_ip(address)
+    let exposed = !is_loopback_ip(mapped)
+    OpenPort { address: move mapped, port: port, exposed: exposed, process: move process }
+}
+
+pub fn attribute_process(pid: u64, marked: bool, processes: Map<u64, ProcInfo>) -> Option<AgentOrigin> {
+    if processes.get_view(pid) is .Some(info) {
+        if info.is_agent {
+            return .Some(AgentOrigin.Itself)
+        }
+    }
+    let at = pid
+    let step: u64 = 0
+    while step < 64 {
+        let .Some(info) = processes.get_view(at) else {
+            break
+        }
+        if info.is_agent {
+            return .Some(AgentOrigin.Child)
+        }
+        at = info.parent
+        step = step + 1
+    }
+    if marked { .Some(AgentOrigin.LeftRunning) } else { .None }
+}
+
+pub fn parse_lsof_ports(sockets: str, processes_text: str) -> Vec<OpenPort> {
+    let processes: Map<u64, ProcInfo> = Map.new()
+    for line in processes_text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let sp1 = try { trimmed.find(" ")? } catch { _ => continue }
+        let pid_s = trimmed[0..sp1]
+        let rest1 = trimmed[(sp1 + 1)..trimmed.len()].trim()
+        let sp2 = try { rest1.find(" ")? } catch { _ => continue }
+        let ppid_s = rest1[0..sp2]
+        let path = rest1[(sp2 + 1)..rest1.len()].trim()
+        let pid = try { std.num.parse_u64(pid_s)? } catch { _ => continue }
+        let ppid = try { std.num.parse_u64(ppid_s)? } catch { _ => continue }
+        let name = if rsplit_once_slash(path) is .Some((_, n)) { n } else { path.clone() }
+        processes.insert(pid, ProcInfo { parent: ppid, is_agent: is_agent_program(name, path) })
+    }
+
+    let pid: u64 = 0
+    let name = ""
+    let ports: Vec<OpenPort> = []
+    for line in sockets.lines() {
+        if line.is_empty() { continue }
+        let tag = line.byte(0)
+        let val = line[1..line.len()]
+        if tag == 112u8 { // 'p'
+            pid = try { std.num.parse_u64(val)? } catch { _ => 0u64 }
+        } else if tag == 99u8 { // 'c'
+            name = val.clone()
+        } else if tag == 110u8 { // 'n'
+            let .Some((host_raw, port_s)) = rsplit_once_byte(val, 58u8) else { continue }
+            let port = try { std.num.parse_u64(port_s)? } catch { _ => continue }
+            let host = host_raw.clone()
+            if host.starts_with("[") && host.ends_with("]") && host.len() >= 2 {
+                host = host[1..(host.len() - 1)].clone()
+            }
+            if host == "*" {
+                host = "0.0.0.0"
+            }
+            let agent = attribute_process(pid, false, processes)
+            ports.push(make_open_port(host, port, .Some(PortProcess {
+                pid: pid,
+                name: name.clone(),
+                agent: agent,
+            })))
+        }
+    }
+    ports
+}
+
+pub fn list_open_ports() -> Vec<OpenPort> needs { std.sys.Process } fails { GuardError } {
+    let cmd_lsof = std.sys.command("/usr/sbin/lsof")
+    cmd_lsof.args = ["-nP", "-iTCP", "-sTCP:LISTEN", "-FpcPn"]
+    let cmd_ps = std.sys.command("/bin/ps")
+    cmd_ps.args = ["-axo", "pid=,ppid=,comm="]
+
+    let sockets = try {
+        let out = std.sys.Process.run(cmd_lsof)?
+        out.stdout
+    } catch {
+        std.sys.IoError { .. } => fail guard_err("could not run /usr/sbin/lsof"),
+        std.sys.Nonzero { .. } => "",
+    }
+    let procs = try {
+        let out = std.sys.Process.run(cmd_ps)?
+        out.stdout
+    } catch {
+        std.sys.IoError { .. } => fail guard_err("could not run /bin/ps"),
+        std.sys.Nonzero { .. } => "",
+    }
+
+    let ports = parse_lsof_ports(sockets, procs)
+    sort_and_dedup_ports(move ports)
+}
+
+pub fn sort_and_dedup_ports(move ports: Vec<OpenPort>) -> Vec<OpenPort> {
+    let n = ports.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && port_less(ports[j], ports[j - 1]) {
+            let a = try { std.Vec.replace(mut ports, j, OpenPort { address: "", port: 0, exposed: false, process: .None })? } catch { _ => break }
+            let b = try { std.Vec.replace(mut ports, j - 1, move a)? } catch { _ => break }
+            let _ = try { std.Vec.replace(mut ports, j, move b)? } catch { _ => break }
+            j = j - 1
+        }
+        i = i + 1
+    }
+    let deduped: Vec<OpenPort> = []
+    for p in move ports {
+        let dup = !deduped.is_empty() && deduped[deduped.len() - 1] == p
+        if !dup {
+            deduped.push(move p)
+        }
+    }
+    deduped
+}
+
+fn port_less(a: OpenPort, b: OpenPort) -> bool {
+    if a.port != b.port {
+        return a.port < b.port
+    }
+    a.address < b.address
+}

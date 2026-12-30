@@ -1,0 +1,618 @@
+namespace bloodguard
+
+@derive(Copy, Eq)
+pub enum AgentTarget {
+    Claude,
+    Codex,
+    Agy,
+}
+
+@derive(Copy, Eq)
+pub enum AgentScope {
+    Claude,
+    Codex,
+    Agy,
+    All,
+}
+
+pub fn agent_scope_targets(scope: AgentScope) -> Vec<AgentTarget> {
+    match scope {
+        AgentScope.Claude => [AgentTarget.Claude],
+        AgentScope.Codex => [AgentTarget.Codex],
+        AgentScope.Agy => [AgentTarget.Agy],
+        AgentScope.All => [AgentTarget.Claude, AgentTarget.Codex, AgentTarget.Agy],
+    }
+}
+
+pub fn agent_target_from_name(s: str) -> Option<AgentTarget> {
+    if s == "claude" { .Some(AgentTarget.Claude) }
+    else if s == "codex" { .Some(AgentTarget.Codex) }
+    else if s == "agy" { .Some(AgentTarget.Agy) }
+    else { .None }
+}
+
+pub fn agent_scope_from_name(s: str) -> Option<AgentScope> {
+    if s == "claude" { .Some(AgentScope.Claude) }
+    else if s == "codex" { .Some(AgentScope.Codex) }
+    else if s == "agy" { .Some(AgentScope.Agy) }
+    else if s == "all" { .Some(AgentScope.All) }
+    else { .None }
+}
+
+fn agent_label(agent: AgentTarget) -> str {
+    match agent {
+        AgentTarget.Claude => "Claude Code",
+        AgentTarget.Codex => "Codex",
+        AgentTarget.Agy => "agy",
+    }
+}
+
+pub fn starter_rules(mode: Mode) -> str {
+    let m = mode.name()
+    "# How often bloodguard steps in: \"quiet\", \"balanced\" or \"strict\".\nmode = \"$m\"\n\n# Programs that may run without being asked about in strict mode.\n# trust = [\"cargo\", \"npm\", \"python3\"]\n\n# Change single rules here. Each can be \"silent\", \"ask\" or \"block\".\n# [rules]\n# force_push = \"block\"\n# exposes_port = \"block\"\n\n# Narrow exceptions, for one rule in one place, so that a single false alarm\n# does not cost you everything else that rule catches.\n# [[allow]]\n# rule = \"delete_outside\"\n# paths = [\"~/.cache/**\"]\n#\n# `commands` names what bloodguard recognised, which `bloodguard explain` prints:\n# [[allow]]\n# rule = \"publish\"\n# commands = [\"gh release\"]\n"
+}
+
+pub fn settings_path(agent: AgentTarget, home: str, cwd: str, project: bool) -> str needs { std.sys.Env } {
+    match agent {
+        AgentTarget.Claude => {
+            if project {
+                return "$cwd/.claude/settings.local.json"
+            }
+            let dir = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "$home/.claude"
+            "$dir/settings.json"
+        }
+        AgentTarget.Codex => {
+            if project {
+                return "$cwd/.codex/hooks.json"
+            }
+            let dir = std.sys.Env.var("CODEX_HOME") ?? "$home/.codex"
+            "$dir/hooks.json"
+        }
+        AgentTarget.Agy => {
+            if project {
+                return "$cwd/.agents/hooks.json"
+            }
+            "$home/.gemini/config/hooks.json"
+        }
+    }
+}
+
+fn format_shell_command(exe: str, agent_flag: str) -> str {
+    if exe.contains(" ") || exe.contains("\t") {
+        "\"$exe\" check --agent $agent_flag"
+    } else {
+        "$exe check --agent $agent_flag"
+    }
+}
+
+fn extract_program(agent: AgentTarget, raw: str) -> str {
+    match agent {
+        AgentTarget.Claude => raw.clone(),
+        _ => {
+            let trimmed = raw.trim()
+            if trimmed.starts_with("\"") {
+                let rest = trimmed[1..trimmed.len()]
+                let end = try { rest.find("\"")? } catch { _ => rest.len() }
+                return rest[0..end].clone()
+            }
+            let parts = split_ws(trimmed)
+            if !parts.is_empty() { parts[0].clone() } else { trimmed.clone() }
+        }
+    }
+}
+
+fn is_guard_bin(path: str) -> bool {
+    let base = path_basename(path)
+    base == "bloodguard" || base == "bloodguard.exe" || base == "diffguard" || base == "diffguard.exe"
+}
+
+fn is_our_hook(agent: AgentTarget, hook: std.json.Value) -> bool {
+    let cmd = json_str_field(hook, "command") ?? ""
+    if cmd.is_empty() {
+        return false
+    }
+    match agent {
+        AgentTarget.Claude => {
+            if !is_guard_bin(cmd) { return false }
+            if hook.get_view("args") is .Some(args) {
+                if args.is_array() && args.len() == 1 {
+                    if args.at_view(0) is .Some(a0) {
+                        return (a0.as_str() ?? "") == "check"
+                    }
+                }
+            }
+            false
+        }
+        _ => {
+            let prog = extract_program(agent, cmd)
+            is_guard_bin(prog) && cmd.contains("check")
+        }
+    }
+}
+
+fn hook_matches_current(agent: AgentTarget, group: std.json.Value, hook: std.json.Value) -> bool {
+    let matcher = json_str_field(group, "matcher") ?? ""
+    let htype = json_str_field(hook, "type") ?? ""
+    match agent {
+        AgentTarget.Claude => {
+            let on_fail = json_str_field(hook, "onFailure") ?? ""
+            matcher == CLAUDE_MATCHER && on_fail == "block" && htype == "command"
+        }
+        AgentTarget.Codex => {
+            matcher == CODEX_MATCHER && htype == "command"
+        }
+        AgentTarget.Agy => {
+            matcher == AGY_MATCHER && (htype.is_empty() || htype == "command")
+        }
+    }
+}
+
+fn json_obj_set(obj_json: str, key: str, val_json: str) -> str fails { GuardError } {
+    let v = try { std.json.Value.parse(obj_json)? } catch { e => fail guard_err("invalid JSON: $e") }
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let buf = std.bytes.Bytes.new()
+            buf.push_byte(123u8)
+            let replaced = false
+            let i: u64 = 0
+            while i < keys.len() {
+                if i > 0 { buf.push_byte(44u8) }
+                buf.push_str(std.json.encode(keys[i]))
+                buf.push_byte(58u8)
+                if keys[i] == key {
+                    buf.push_str(val_json)
+                    replaced = true
+                } else {
+                    buf.push_str(values[i].encode())
+                }
+                i = i + 1
+            }
+            if !replaced {
+                if keys.len() > 0 { buf.push_byte(44u8) }
+                buf.push_str(std.json.encode(key))
+                buf.push_byte(58u8)
+                buf.push_str(val_json)
+            }
+            buf.push_byte(125u8)
+            try { buf.to_str()? } catch { _ => "{}" }
+        }
+        _ => fail guard_err("expected JSON object"),
+    }
+}
+
+fn json_obj_remove(obj_json: str, key: str) -> str fails { GuardError } {
+    let v = try { std.json.Value.parse(obj_json)? } catch { e => fail guard_err("invalid JSON: $e") }
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let buf = std.bytes.Bytes.new()
+            buf.push_byte(123u8)
+            let wrote: u64 = 0
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] != key {
+                    if wrote > 0 { buf.push_byte(44u8) }
+                    buf.push_str(std.json.encode(keys[i]))
+                    buf.push_byte(58u8)
+                    buf.push_str(values[i].encode())
+                    wrote = wrote + 1
+                }
+                i = i + 1
+            }
+            buf.push_byte(125u8)
+            try { buf.to_str()? } catch { _ => "{}" }
+        }
+        _ => fail guard_err("expected JSON object"),
+    }
+}
+
+fn json_arr_push(arr_json: str, elem_json: str) -> str fails { GuardError } {
+    let v = try { std.json.Value.parse(arr_json)? } catch { e => fail guard_err("invalid JSON: $e") }
+    match v {
+        std.json.Value.List { items } => {
+            let buf = std.bytes.Bytes.new()
+            buf.push_byte(91u8)
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 { buf.push_byte(44u8) }
+                buf.push_str(items[i].encode())
+                i = i + 1
+            }
+            if items.len() > 0 { buf.push_byte(44u8) }
+            buf.push_str(elem_json)
+            buf.push_byte(93u8)
+            try { buf.to_str()? } catch { _ => "[]" }
+        }
+        _ => fail guard_err("expected JSON array"),
+    }
+}
+
+pub fn add_hook_json(agent: AgentTarget, settings_json: str, exe: str) -> str fails { GuardError } {
+    let root = try { std.json.Value.parse(settings_json)? } catch { e => fail guard_err("invalid JSON: $e") }
+    if !root.is_object() {
+        fail guard_err("settings are not an object")
+    }
+    let container_key = match agent {
+        AgentTarget.Agy => "bloodguard",
+        _ => "hooks",
+    }
+    let container_json = "{}"
+    if root.get_view(container_key) is .Some(cv) {
+        if !cv.is_object() {
+            fail guard_err("`$container_key` is not an object")
+        }
+        container_json = cv.encode()
+    }
+    let container = try { std.json.Value.parse(container_json)? } catch { _ => fail guard_err("invalid container") }
+    let pre_json = "[]"
+    if container.get_view("PreToolUse") is .Some(pv) {
+        if !pv.is_array() {
+            fail guard_err("`$container_key.PreToolUse` is not a list")
+        }
+        pre_json = pv.encode()
+    }
+    let entry_json = match agent {
+        AgentTarget.Claude => {
+            let m = std.json.encode(CLAUDE_MATCHER)
+            let c = std.json.encode(exe)
+            "{\"matcher\":$m,\"hooks\":[{\"type\":\"command\",\"command\":$c,\"args\":[\"check\"],\"timeout\":10,\"onFailure\":\"block\"}]}"
+        }
+        AgentTarget.Codex => {
+            let m = std.json.encode(CODEX_MATCHER)
+            let c = std.json.encode(format_shell_command(exe, "codex"))
+            "{\"matcher\":$m,\"hooks\":[{\"type\":\"command\",\"command\":$c,\"timeout\":10}]}"
+        }
+        AgentTarget.Agy => {
+            let m = std.json.encode(AGY_MATCHER)
+            let c = std.json.encode(format_shell_command(exe, "agy"))
+            "{\"matcher\":$m,\"hooks\":[{\"type\":\"command\",\"command\":$c,\"timeout\":10}]}"
+        }
+    }
+    let new_pre = json_arr_push(pre_json, entry_json)?
+    let new_container = json_obj_set(container_json, "PreToolUse", new_pre)?
+    json_obj_set(settings_json, container_key, new_container)?
+}
+
+pub fn remove_hook_json(agent: AgentTarget, settings_json: str) -> (str, bool) fails { GuardError } {
+    let root = try { std.json.Value.parse(settings_json)? } catch { e => fail guard_err("invalid JSON: $e") }
+    if !root.is_object() {
+        return (settings_json.clone(), false)
+    }
+    let container_key = match agent {
+        AgentTarget.Agy => "bloodguard",
+        _ => "hooks",
+    }
+    let .Some(cv) = root.get_view(container_key) else {
+        return (settings_json.clone(), false)
+    }
+    if !cv.is_object() {
+        return (settings_json.clone(), false)
+    }
+    let container_json = cv.encode()
+    let .Some(pv) = cv.get_view("PreToolUse") else {
+        return (settings_json.clone(), false)
+    }
+    if !pv.is_array() {
+        return (settings_json.clone(), false)
+    }
+
+    let removed_any = false
+    let kept_groups: Vec<str> = []
+    let gi: u64 = 0
+    while gi < pv.len() {
+        if pv.at_view(gi) is .Some(group) {
+            if group.get_view("hooks") is .Some(harr) {
+                if harr.is_array() {
+                    let kept_hooks: Vec<str> = []
+                    let hi: u64 = 0
+                    let had = harr.len()
+                    while hi < had {
+                        if harr.at_view(hi) is .Some(h) {
+                            let h_owned = try { std.json.Value.parse(h.encode())? } catch { _ => std.json.Value.Null }
+                            if is_our_hook(agent, h_owned) {
+                                removed_any = true
+                            } else {
+                                kept_hooks.push(h.encode())
+                            }
+                        }
+                        hi = hi + 1
+                    }
+                    if kept_hooks.len() == had {
+                        kept_groups.push(group.encode())
+                    } else if !kept_hooks.is_empty() {
+                        let new_harr = "[${std.text.join(kept_hooks, ",")}]"
+                        let new_grp = json_obj_set(group.encode(), "hooks", new_harr)?
+                        kept_groups.push(move new_grp)
+                    }
+                } else {
+                    kept_groups.push(group.encode())
+                }
+            } else {
+                kept_groups.push(group.encode())
+            }
+        }
+        gi = gi + 1
+    }
+
+    if !removed_any {
+        return (settings_json.clone(), false)
+    }
+    if kept_groups.is_empty() {
+        let new_container = json_obj_remove(container_json, "PreToolUse")?
+        let nc_val = try { std.json.Value.parse(new_container)? } catch { _ => std.json.Value.Null }
+        if nc_val.len() == 0 {
+            let new_root = json_obj_remove(settings_json, container_key)?
+            return (move new_root, true)
+        }
+        let new_root = json_obj_set(settings_json, container_key, new_container)?
+        return (move new_root, true)
+    }
+    let new_pre = "[${std.text.join(kept_groups, ",")}]"
+    let new_container = json_obj_set(container_json, "PreToolUse", new_pre)?
+    let new_root = json_obj_set(settings_json, container_key, new_container)?
+    (move new_root, true)
+}
+
+fn read_settings_json(path: str) -> str needs { std.sys.Fs } fails { GuardError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists {
+        return "{}"
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail guard_err("$path: could not read file"),
+        std.Malformed { .. } => fail guard_err("$path: invalid UTF-8"),
+    }
+    if text.trim().is_empty() {
+        return "{}"
+    }
+    let v = try { std.json.Value.parse(text)? } catch { e => fail guard_err("$path is not valid JSON, so it was left alone: $e") }
+    if !v.is_object() {
+        fail guard_err("$path is not a JSON object, so it was left alone")
+    }
+    v.encode()
+}
+
+fn save_settings_json(path: str, json_str: str) needs { std.sys.Fs } fails { GuardError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if exists {
+        let backup = "$path.bloodguard-backup"
+        let _ = try { std.sys.Fs.copy_file(path, backup)? } catch { e => fail guard_err("backup $path: $e") }
+    }
+    if rsplit_once_slash(path) is .Some((dir, _)) {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail guard_err("mkdir $dir: $e") }
+    }
+    let pretty = try { std.json.format_pretty(json_str)? } catch { _ => json_str.clone() }
+    let with_nl = "$pretty\n"
+    try { std.sys.Fs.write(path, std.bytes.of_str(with_nl))? } catch { e => fail guard_err("write $path: $e") }
+}
+
+pub fn setup_init(scope: AgentScope, project: bool, mode: Mode, dry_run: bool, home: str, cwd: str, exe: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { GuardError } {
+    let _ = load_rules(home, .None)?
+    let rpath = user_rules_path(home)
+    let new_rules = !(try { std.sys.Fs.exists(rpath)? } catch { _ => false })
+
+    let targets = agent_scope_targets(scope)
+    let planned_paths: Vec<str> = []
+    let planned_before: Vec<str> = []
+    let planned_after: Vec<str> = []
+    let planned_agents: Vec<AgentTarget> = []
+
+    for agent in targets {
+        let sp = settings_path(agent, home, cwd, project)
+        let before = read_settings_json(sp)?
+        let (cleaned, _) = remove_hook_json(agent, before)?
+        let after = add_hook_json(agent, cleaned, exe)?
+        planned_agents.push(agent)
+        planned_paths.push(move sp)
+        planned_before.push(move before)
+        planned_after.push(move after)
+    }
+
+    if dry_run {
+        let i: u64 = 0
+        while i < planned_paths.len() {
+            let pretty = try { std.json.format_pretty(planned_after[i])? } catch { _ => planned_after[i].clone() }
+            write_stdout("Would write ${planned_paths[i]}:\n$pretty\n")?
+            i = i + 1
+        }
+        if new_rules {
+            write_stdout("\nWould write $rpath:\n${starter_rules(mode)}")?
+        }
+        return
+    }
+
+    if new_rules {
+        if rsplit_once_slash(rpath) is .Some((dir, _)) {
+            try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail guard_err("mkdir $dir: $e") }
+        }
+        try { std.sys.Fs.write(rpath, std.bytes.of_str(starter_rules(mode)))? } catch { e => fail guard_err("write $rpath: $e") }
+        write_stdout("Wrote your rules to $rpath (${mode.name()} mode).\n")?
+    } else {
+        write_stdout("Kept your rules in $rpath.\n")?
+    }
+
+    let i: u64 = 0
+    while i < planned_paths.len() {
+        let agent = planned_agents[i]
+        let sp = planned_paths[i]
+        if planned_after[i] == planned_before[i] {
+            write_stdout("Already connected (${agent_label(agent)}) in $sp.\n")?
+        } else {
+            save_settings_json(sp, planned_after[i])?
+            write_stdout("Connected (${agent_label(agent)}) in $sp.\n")?
+        }
+        if agent == AgentTarget.Codex {
+            write_stdout("Note: Codex requires trusting new hooks interactively via `/hooks` in a session.\n")?
+        }
+        i = i + 1
+    }
+    write_stdout("\nNew sessions will use it. Run `bloodguard doctor` to check that it works.\n")?
+}
+
+pub fn setup_uninstall(scope: AgentScope, project: bool, home: str, cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { GuardError } {
+    for agent in agent_scope_targets(scope) {
+        let sp = settings_path(agent, home, cwd, project)
+        let before = read_settings_json(sp)?
+        let (after, removed) = remove_hook_json(agent, before)?
+        if removed {
+            save_settings_json(sp, after)?
+            write_stdout("Disconnected (${agent_label(agent)}) in $sp. Your rules were kept.\n")?
+        } else {
+            write_stdout("Not connected (${agent_label(agent)}) in $sp.\n")?
+        }
+    }
+}
+
+struct DoctorCheck {
+    status: str,
+    message: str,
+}
+
+pub fn setup_doctor(scope_opt: Option<AgentScope>, json_out: bool, home: str, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { GuardError } {
+    let checks: Vec<DoctorCheck> = []
+    let rules_res = try {
+        let r = load_rules(home, .Some(cwd.clone()))?
+        checks.push(DoctorCheck { status: "ok", message: "rules are valid (${r.mode().name()} mode)" })
+        true
+    } catch { e => {
+        checks.push(DoctorCheck { status: "fail", message: "rules: ${e.message}" })
+        false
+    } }
+    let _ = rules_res
+
+    if scope_opt is .Some(explicit) {
+        for agent in agent_scope_targets(explicit) {
+            let _ = doctor_check_agent(agent, home, cwd, true, mut checks)
+        }
+    } else {
+        let any_connected = false
+        for agent in agent_scope_targets(AgentScope.All) {
+            if doctor_check_agent(agent, home, cwd, false, mut checks) {
+                any_connected = true
+            }
+        }
+        if !any_connected {
+            checks.push(DoctorCheck {
+                status: "fail",
+                message: "not connected to any agent; run `bloodguard init` (or `--agent codex` / `--agent agy`)",
+            })
+        }
+    }
+
+    let healthy = true
+    for c in checks {
+        if c.status == "fail" {
+            healthy = false
+            break
+        }
+    }
+
+    if json_out {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"healthy\":")
+        buf.push_str(if healthy { "true" } else { "false" })
+        buf.push_str(",\"checks\":[")
+        let i: u64 = 0
+        while i < checks.len() {
+            if i > 0 { buf.push_byte(44u8) }
+            buf.push_str("{\"status\":")
+            buf.push_str(std.json.encode(checks[i].status))
+            buf.push_str(",\"message\":")
+            buf.push_str(std.json.encode(checks[i].message))
+            buf.push_byte(125u8)
+            i = i + 1
+        }
+        buf.push_str("]}\n")
+        let out = try { buf.to_str()? } catch { _ => "{}\n" }
+        write_stdout(out)?
+    } else {
+        for c in checks {
+            let label = if c.status == "fail" { "FAIL" } else if c.status == "ok" { "ok" } else { "??" }
+            write_stdout("${pad_right(label, 4)} ${c.message}\n")?
+        }
+    }
+    healthy
+}
+
+fn doctor_check_agent(agent: AgentTarget, home: str, cwd: str, require_connected: bool, mut checks: Vec<DoctorCheck>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let connected = false
+    let scopes: Vec<bool> = [false, true]
+    for is_proj in scopes {
+        let sp = settings_path(agent, home, cwd, is_proj)
+        let exists = try { std.sys.Fs.exists(sp)? } catch { _ => false }
+        if !exists { continue }
+        let json_str = try { read_settings_json(sp)? } catch { e => {
+            checks.push(DoctorCheck { status: "fail", message: e.message })
+            continue
+        } }
+        let root = try { std.json.Value.parse(json_str)? } catch { _ => continue }
+        if agent == AgentTarget.Claude {
+            if root.get_view("disableAllHooks") is .Some(dv) {
+                if dv.as_bool() == .Some(true) {
+                    checks.push(DoctorCheck { status: "fail", message: "$sp turns all hooks off" })
+                }
+            }
+        }
+        let container_key = match agent {
+            AgentTarget.Agy => "bloodguard",
+            _ => "hooks",
+        }
+        let .Some(cv) = root.get_view(container_key) else { continue }
+        let .Some(pv) = cv.get_view("PreToolUse") else { continue }
+        if !pv.is_array() { continue }
+        let gi: u64 = 0
+        while gi < pv.len() {
+            if pv.at_view(gi) is .Some(group) {
+                let grp_owned = try { std.json.Value.parse(group.encode())? } catch { _ => std.json.Value.Null }
+                if group.get_view("hooks") is .Some(harr) {
+                    let hi: u64 = 0
+                    while hi < harr.len() {
+                        if harr.at_view(hi) is .Some(h) {
+                            let h_owned = try { std.json.Value.parse(h.encode())? } catch { _ => std.json.Value.Null }
+                            if is_our_hook(agent, h_owned) {
+                                connected = true
+                                let scope_flag = if is_proj { " --project" } else { "" }
+                                let agent_flag = match agent {
+                                    AgentTarget.Claude => "",
+                                    AgentTarget.Codex => " --agent codex",
+                                    AgentTarget.Agy => " --agent agy",
+                                }
+                                if !hook_matches_current(agent, grp_owned, h_owned) {
+                                    checks.push(DoctorCheck {
+                                        status: "fail",
+                                        message: "$sp differs from the current hook configuration. Run `bloodguard init$agent_flag$scope_flag` to refresh it.",
+                                    })
+                                } else {
+                                    let raw_cmd = json_str_field(h_owned, "command") ?? ""
+                                    let prog = extract_program(agent, raw_cmd)
+                                    let prog_exists = try { std.sys.Fs.exists(prog)? } catch { _ => false }
+                                    if prog_exists {
+                                        checks.push(DoctorCheck {
+                                            status: "ok",
+                                            message: "connected (${agent_label(agent)}) in $sp and blocking",
+                                        })
+                                    } else {
+                                        checks.push(DoctorCheck {
+                                            status: "fail",
+                                            message: "connected (${agent_label(agent)}) in $sp, but $prog does not exist",
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                        hi = hi + 1
+                    }
+                }
+            }
+            gi = gi + 1
+        }
+    }
+    if require_connected && !connected {
+        let hint = match agent {
+            AgentTarget.Claude => "bloodguard init",
+            AgentTarget.Codex => "bloodguard init --agent codex",
+            AgentTarget.Agy => "bloodguard init --agent agy",
+        }
+        checks.push(DoctorCheck { status: "fail", message: "not connected to ${agent_label(agent)}; run `$hint`" })
+    }
+    connected
+}

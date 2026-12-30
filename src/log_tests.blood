@@ -1,0 +1,48 @@
+namespace bloodguard
+
+test "log: format_utc dates and record/show roundtrip in MemFs" {
+    assert pad4(9) == "0009"
+    assert pad4(99) == "0099"
+    assert pad4(999) == "0999"
+    assert pad4(1000) == "1000"
+    assert format_utc(0) == "1970-01-01 00:00 UTC"
+    assert format_utc(951782400) == "2000-02-29 00:00 UTC"
+    assert format_utc(1798203900) == "2026-12-25 13:05 UTC"
+    // Exact boundary at 10 (10:10 on Oct 10)
+    assert format_utc(1760091000) == "2025-10-10 10:10 UTC"
+
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        // Log rotation boundary: len == max_size does not rotate; len > max_size rotates
+        std.sys.Fs.make_dir_all("/rot")?
+        std.sys.Fs.write("/rot/a.jsonl", std.bytes.of_str("12345"))?
+        log_rotate_if_needed("/rot/a.jsonl", "/rot/a.old.jsonl", 5)
+        assert try { std.sys.Fs.exists("/rot/a.jsonl")? } catch { _ => false }
+        assert !(try { std.sys.Fs.exists("/rot/a.old.jsonl")? } catch { _ => false })
+        log_rotate_if_needed("/rot/a.jsonl", "/rot/a.old.jsonl", 4)
+        assert try { std.sys.Fs.exists("/rot/a.old.jsonl")? } catch { _ => false }
+
+        // Before any records
+        log_show("/home/u", 10)?
+        let out0 = std.sys.Stdio.Capture.stdout_text()?
+        assert out0.contains("Nothing has been asked about or blocked yet.")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Record two decisions and verify tail limiting (number = 1)
+        let dec1 = Decision {
+            verdict: Verdict.Ask,
+            reasons: [Reason { verdict: Verdict.Ask, effect: effect_new(Kind.ForcePush, "git push --force") }],
+        }
+        let dec2 = Decision {
+            verdict: Verdict.Block,
+            reasons: [Reason { verdict: Verdict.Block, effect: effect_new(Kind.DeleteCritical, "/") }],
+        }
+        log_record("/home/u", "sess-1", "/home/u/firstapp", dec1)?
+        log_record("/home/u", "sess-2", "/home/u/myapp", dec2)?
+        log_show("/home/u", 1)?
+        let out1 = std.sys.Stdio.Capture.stdout_text()?
+        assert !out1.contains("firstapp")
+        assert out1.contains("block")
+        assert out1.contains("myapp")
+        assert out1.contains("delete_critical: /")
+    }
+}

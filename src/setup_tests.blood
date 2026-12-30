@@ -1,0 +1,54 @@
+namespace bloodguard
+
+test "setup: init, dry-run, doctor, and uninstall across Claude, Codex, and Agy" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.Fs.make_dir_all("/home/u/proj")?
+        std.sys.Fs.make_dir_all("/usr/local/bin")?
+        std.sys.Fs.write("/usr/local/bin/bloodguard", std.bytes.of_str("bin"))?
+
+        // Dry run writes nothing
+        setup_init(AgentScope.All, false, Mode.Balanced, true, "/home/u", "/home/u/proj", "/usr/local/bin/bloodguard")?
+        let dry_out = std.sys.Stdio.Capture.stdout_text()?
+        assert dry_out.contains("Would write")
+        assert !(try { std.sys.Fs.exists("/home/u/.config/bloodguard/rules.toml")? } catch { _ => false })
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Real init for all three agents
+        setup_init(AgentScope.All, false, Mode.Strict, false, "/home/u", "/home/u/proj", "/usr/local/bin/bloodguard")?
+        let init_out = std.sys.Stdio.Capture.stdout_text()?
+        assert init_out.contains("Connected (Claude Code)")
+        assert init_out.contains("Connected (Codex)")
+        assert init_out.contains("Connected (agy)")
+        assert try { std.sys.Fs.exists("/home/u/.config/bloodguard/rules.toml")? } catch { _ => false }
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Doctor reports healthy when binary exists and hooks match
+        let healthy = setup_doctor(.None, true, "/home/u", "/home/u/proj")?
+        assert healthy
+        let doc_json = std.sys.Stdio.Capture.stdout_text()?
+        assert doc_json.contains("\"healthy\":true")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Uninstall disconnects all three
+        setup_uninstall(AgentScope.All, false, "/home/u", "/home/u/proj")?
+        let un_out = std.sys.Stdio.Capture.stdout_text()?
+        assert un_out.contains("Disconnected (Claude Code)")
+        assert un_out.contains("Disconnected (Codex)")
+        assert un_out.contains("Disconnected (agy)")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Doctor reports unhealthy after uninstall
+        let healthy2 = setup_doctor(.None, false, "/home/u", "/home/u/proj")?
+        assert !healthy2
+    }
+}
+
+test "setup: refuses unexpected JSON shapes" {
+    let bad1 = try { let _ = add_hook_json(AgentTarget.Claude, "{\"hooks\":[]}", "/bin/bloodguard")?; false } catch { _ => true }
+    assert bad1
+    let bad2 = try { let _ = add_hook_json(AgentTarget.Codex, "{\"hooks\":{\"PreToolUse\":{}}}", "/bin/bloodguard")?; false } catch { _ => true }
+    assert bad2
+    let bad3 = try { let _ = add_hook_json(AgentTarget.Agy, "{\"bloodguard\":[]}", "/bin/bloodguard")?; false } catch { _ => true }
+    assert bad3
+}

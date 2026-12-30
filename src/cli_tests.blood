@@ -1,0 +1,134 @@
+namespace bloodguard
+
+test "cli: help, version, explain, check (claude/codex/agy/fail-closed), and unknown command" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/home/u/app")
+        std.sys.Env.Test.set("BLOODGUARD_NO_LOG", "1")
+        std.sys.Fs.make_dir_all("/home/u/app")?
+
+        // --version
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("--version")
+        assert cli_run() == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("bloodguard 0.1.0")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // explain
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("explain")
+        std.sys.Env.Test.push_arg("rm -rf /")
+        assert cli_run() == 0u8
+        let exp = std.sys.Stdio.Capture.stdout_text()?
+        assert exp.contains("deletes something critical")
+        assert exp.contains("block")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // check Claude Code (blocks rm -rf /)
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("check")
+        std.sys.Stdio.Capture.feed_text("{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm -rf /\"},\"cwd\":\"/home/u/app\",\"session_id\":\"s1\"}")
+        assert cli_run() == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"permissionDecision\":\"deny\"")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // check Agy (auto-detected via toolCall)
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("check")
+        std.sys.Stdio.Capture.feed_text("{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git push -f\"}},\"cwd\":\"/home/u/app\",\"conversationId\":\"c1\"}")
+        assert cli_run() == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"decision\":\"ask\"")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // check fail-closed on malformed JSON -> exit 2 for Claude
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("check")
+        std.sys.Stdio.Capture.feed_text("not valid json")
+        assert cli_run() == 2u8
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // check fail-closed for Agy -> exit 0 + deny JSON on stdout
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("check")
+        std.sys.Env.Test.push_arg("--agent")
+        std.sys.Env.Test.push_arg("agy")
+        std.sys.Stdio.Capture.feed_text("not valid json")
+        assert cli_run() == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"decision\":\"deny\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // explain reading a local script via DiskScripts
+        std.sys.Fs.write("/home/u/app/danger.sh", std.bytes.of_str("#!/bin/sh\nrm -rf /\n"))?
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("explain")
+        std.sys.Env.Test.push_arg("./danger.sh")
+        assert cli_run() == 0u8
+        let exp_s = std.sys.Stdio.Capture.stdout_text()?
+        assert exp_s.contains("deletes something critical")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // init --dry-run vs init --bogus
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("init")
+        std.sys.Env.Test.push_arg("--dry-run")
+        assert cli_run() == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Would write")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("init")
+        std.sys.Env.Test.push_arg("--bogus")
+        assert cli_run() == 1u8
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // ports --bogus fails
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("ports")
+        std.sys.Env.Test.push_arg("--bogus")
+        assert cli_run() == 1u8
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // scan via CLI with --path and --json
+        std.sys.Fs.make_dir_all("/home/u/sess")?
+        std.sys.Fs.write("/home/u/sess/a.jsonl", std.bytes.of_str("{\"cwd\":\"/home/u/app\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-30\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"Bash\",\"input\":{\"command\":\"git push -f\"}}]}}\n"))?
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("scan")
+        std.sys.Env.Test.push_arg("--path")
+        std.sys.Env.Test.push_arg("/home/u/sess")
+        std.sys.Env.Test.push_arg("--json")
+        assert cli_run() == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"force_push\"")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // filter_ports with all=false keeps only agent ports; all=true keeps all
+        let (agent_only, unk) = filter_ports([
+            make_open_port("127.0.0.1", 3000, .None),
+            make_open_port("0.0.0.0", 8080, .Some(PortProcess { pid: 42, name: "node", agent: .Some(AgentOrigin.Child) })),
+            make_open_port("127.0.0.1", 5432, .Some(PortProcess { pid: 9, name: "postgres", agent: .None })),
+        ], false)
+        assert unk == 1
+        assert agent_only.len() == 1
+        assert agent_only[0].port == 8080
+
+        let (all_ports, _) = filter_ports([
+            make_open_port("127.0.0.1", 3000, .None),
+            make_open_port("0.0.0.0", 8080, .Some(PortProcess { pid: 42, name: "node", agent: .Some(AgentOrigin.Child) })),
+        ], true)
+        assert all_ports.len() == 2
+
+        // format_ports_json produces valid JSON with multiple entries
+        let pjson = format_ports_json([
+            make_open_port("127.0.0.1", 3000, .None),
+            make_open_port("0.0.0.0", 8080, .Some(PortProcess { pid: 42, name: "node", agent: .Some(AgentOrigin.Child) })),
+        ])
+        let parsed_p = std.json.Value.parse(pjson)?
+        assert parsed_p.is_array() && parsed_p.len() == 2
+
+        // unknown command -> exit 1
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("bogus")
+        assert cli_run() == 1u8
+    }
+}

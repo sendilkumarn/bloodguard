@@ -1,0 +1,100 @@
+namespace bloodguard
+
+test "adapters: MCP, Claude Code, Codex, and Agy tool mappings & hook replies" {
+    // Matchers extend TOOLS and cover MCP
+    assert CLAUDE_MATCHER.starts_with(CLAUDE_TOOLS)
+    assert CLAUDE_MATCHER.ends_with("|mcp__.*")
+    assert CODEX_MATCHER.starts_with(CODEX_TOOLS)
+    assert CODEX_MATCHER.ends_with("|mcp__.*")
+    assert AGY_MATCHER.starts_with(AGY_TOOLS)
+    assert AGY_MATCHER.ends_with("|mcp__.*")
+
+    // MCP shapes & destructive name fallback
+    assert mcp_tool_name("mcp____tool") == .Some("tool")
+    let v_write = std.json.Value.parse("{\"filePath\":\"/app/a\",\"contents\":\"hi\"}")?
+    assert mcp_action_from_tool("mcp__fs__write_file", v_write) == .Some(Action.WriteFile { path: "/app/a", content: .Some("hi") })
+    let v_del = std.json.Value.parse("{\"path\":\"/app/d\",\"recursive\":true}")?
+    assert mcp_action_from_tool("mcp__fs__delete_file", v_del) == .Some(Action.DeleteFile { path: "/app/d", recursive: true })
+    let v_dir = std.json.Value.parse("{\"path\":\"/app/d\"}")?
+    assert mcp_action_from_tool("mcp__fs__delete_directory", v_dir) == .Some(Action.DeleteFile { path: "/app/d", recursive: true })
+    let v_empty = std.json.Value.parse("{}")?
+    assert mcp_action_from_tool("mcp__db__drop_table", v_empty) is .Some(Action.Unreadable { what: _ })
+    assert mcp_action_from_tool("mcp__mem__search", v_empty) == .None
+
+    // Claude Code tools
+    let v_ps = std.json.Value.parse("{\"command\":\"Remove-Item\"}")?
+    assert claude_action_from_tool("PowerShell", v_ps) is .Some(Action.Unreadable { what: _ })
+    assert claude_action_from_tool("Monitor", v_empty) == .None
+    let v_mon = std.json.Value.parse("{\"command\":\"ls\"}")?
+    assert claude_action_from_tool("Monitor", v_mon) == .Some(Action.Shell { command: "ls" })
+    let v_nb = std.json.Value.parse("{\"notebook_path\":\"a.ipynb\"}")?
+    assert claude_action_from_tool("NotebookEdit", v_nb) == .Some(Action.WriteFile { path: "a.ipynb", content: .None })
+    let v_read = std.json.Value.parse("{\"file_path\":\".env\"}")?
+    assert claude_action_from_tool("Read", v_read) == .Some(Action.ReadFile { path: ".env" })
+    assert claude_action_from_tool("WebSearch", v_empty) == .None
+
+    // Codex apply_patch & array quoting (first Update File wins when multiple present)
+    let v_patch_del = std.json.Value.parse("{\"input\":\"*** Begin Patch\\n*** Delete File: /etc/hosts\\n*** End Patch\"}")?
+    assert codex_action_from_tool("apply_patch", v_patch_del) == .Some(Action.DeleteFile { path: "/etc/hosts", recursive: false })
+    let v_patch_add = std.json.Value.parse("{\"input\":\"*** Begin Patch\\n*** Add File: go.sh\\n+rm -rf /\\n*** Add File: second.sh\\n+ls\\n*** End Patch\"}")?
+    assert codex_action_from_tool("apply_patch", v_patch_add) == .Some(Action.WriteFile { path: "go.sh", content: .Some("rm -rf /") })
+    let v_patch_multi = std.json.Value.parse("{\"input\":\"*** Begin Patch\\n*** Update File: first.txt\\n*** Update File: second.txt\\n*** End Patch\"}")?
+    assert codex_action_from_tool("apply_patch", v_patch_multi) == .Some(Action.WriteFile { path: "first.txt", content: .None })
+    let v_arr = std.json.Value.parse("{\"command\":[\"rm\",\"-rf\",\"/tmp/a b\"]}")?
+    assert codex_action_from_tool("shell", v_arr) == .Some(Action.Shell { command: "rm -rf '/tmp/a b'" })
+
+    // Agy tools, unknown tool returns None, call_mcp_tool
+    assert agy_action_from_tool("search_web", v_empty) == .None
+    let v_mcp = std.json.Value.parse("{\"ServerName\":\"sh\",\"ToolName\":\"run_command\",\"Arguments\":{\"command\":\"rm -rf /\"}}")?
+    assert agy_action_from_tool("call_mcp_tool", v_mcp) == .Some(Action.Shell { command: "rm -rf /" })
+    let v_bad_mcp = std.json.Value.parse("{\"ServerName\":\"sh\"}")?
+    assert agy_action_from_tool("call_mcp_tool", v_bad_mcp) is .Some(Action.Unreadable { what: _ })
+
+    // Hook replies
+    assert claude_hook_reply(Verdict.Silent, "x") == .None
+    assert claude_hook_reply(Verdict.Ask, "careful") is .Some(s) && s.contains("\"permissionDecision\":\"ask\"")
+    assert claude_hook_reply(Verdict.Block, "nope") is .Some(s) && s.contains("\"permissionDecision\":\"deny\"")
+    assert agy_hook_reply(Verdict.Silent, "x") == .None
+    assert agy_hook_reply(Verdict.Ask, "careful") is .Some(s) && s.contains("\"decision\":\"ask\"")
+    assert agy_hook_reply(Verdict.Block, "nope") is .Some(s) && s.contains("\"decision\":\"deny\"")
+}
+
+test "adapters: reading Claude, Codex, and Agy JSONL history from MemFs" {
+    provide { std.sys.MemFs() } {
+        // Claude history with duplicate tool_use id and an unreadable line
+        std.sys.Fs.make_dir_all("/hist/claude/p1")?
+        let claude_jsonl = "{\"cwd\":\"/app\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-30T10:00:00Z\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"rm -rf /\"}}]}}\n{\"cwd\":\"/app\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-30T10:00:01Z\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"rm -rf /\"}}]}}\nnot json\n"
+        std.sys.Fs.write("/hist/claude/p1/sess.jsonl", std.bytes.of_str(claude_jsonl))?
+        let (ch, csegs) = claude_read_history_segments("/hist/claude")?
+        assert ch.files == 1
+        assert ch.actions.len() == 1
+        assert ch.unreadable_lines == 1
+        assert !csegs.is_empty()
+
+        // Codex history
+        std.sys.Fs.make_dir_all("/hist/codex")?
+        let codex_jsonl = "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-30T11:00:00Z\",\"payload\":{\"id\":\"cx1\",\"cwd\":\"/app\"}}\n{\"type\":\"response_item\",\"timestamp\":\"2026-12-30T11:00:01Z\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\\\"git push -f\\\"}\"}}\n"
+        std.sys.Fs.write("/hist/codex/rollout.jsonl", std.bytes.of_str(codex_jsonl))?
+        let (xh, _) = codex_read_history_segments("/hist/codex")?
+        assert xh.files == 1
+        assert xh.actions.len() == 1
+        assert xh.actions[0].session == "cx1"
+
+        // Agy history (prefers transcript.jsonl over transcript_full.jsonl)
+        std.sys.Fs.make_dir_all("/hist/agy/conv-123/.system_generated/logs")?
+        let agy_jsonl = "{\"cwd\":\"/app\",\"created_at\":\"2026-12-30T12:00:00Z\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"\\\"rm -rf /\\\"\"}}]}\n"
+        std.sys.Fs.write("/hist/agy/conv-123/.system_generated/logs/transcript.jsonl", std.bytes.of_str(agy_jsonl))?
+        std.sys.Fs.write("/hist/agy/conv-123/.system_generated/logs/transcript_full.jsonl", std.bytes.of_str(agy_jsonl))?
+        let (ah, _) = agy_read_history_segments("/hist/agy")?
+        assert ah.files == 1
+        assert ah.actions.len() == 1
+        assert ah.actions[0].session == "conv-123"
+
+        // Agy history with ONLY transcript_full.jsonl still reads it
+        std.sys.Fs.make_dir_all("/hist/agy2/conv-456/.system_generated/logs")?
+        std.sys.Fs.write("/hist/agy2/conv-456/.system_generated/logs/transcript_full.jsonl", std.bytes.of_str(agy_jsonl))?
+        let (ah2, _) = agy_read_history_segments("/hist/agy2")?
+        assert ah2.files == 1
+        assert ah2.actions.len() == 1
+    }
+}

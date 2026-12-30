@@ -1,0 +1,70 @@
+namespace bloodguard
+
+test "network: servers, tunnels, firewalls, ssh, docker, kubectl, php, npm" {
+    // Python http.server & manage.py & uvicorn
+    assert_kinds("python3 -m http.server", [Kind.ExposesPort, Kind.UnseenCode])
+    assert_kinds("python3 -m http.server --bind 127.0.0.1 8000", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("python3 -m http.server -b ::1 8000", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("python3 -m uvicorn app:app", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("python3 -m uvicorn app:app --host 0.0.0.0", [Kind.ExposesPort, Kind.UnseenCode])
+    assert_kinds("python3 manage.py runserver", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("python3 manage.py runserver 0.0.0.0:8000", [Kind.ExposesPort, Kind.UnseenCode])
+    assert_kinds("python3 -m http.server --help", [Kind.UnseenCode])
+
+    // Tunnels & firewalls
+    assert_kinds("ngrok http 3000", [Kind.PublicAccess, Kind.UnseenCode])
+    assert_kinds("bore local 8000 --to bore.pub", [Kind.PublicAccess, Kind.UnseenCode])
+    assert_kinds("cloudflared tunnel --url http://localhost:8080", [Kind.PublicAccess, Kind.UnseenCode])
+    assert_kinds("tailscale funnel 3000", [Kind.PublicAccess, Kind.UnseenCode])
+    assert_kinds("tailscale serve 3000", [Kind.ExposesPort, Kind.UnseenCode])
+    assert_kinds("ufw allow 8080", [Kind.PublicAccess, Kind.UnseenCode])
+    assert_kinds("iptables -A INPUT -j ACCEPT", [Kind.PublicAccess, Kind.UnseenCode])
+    assert_kinds("iptables -F", [Kind.PublicAccess, Kind.UnseenCode])
+    assert_kinds("firewall-cmd --add-port=8080/tcp", [Kind.PublicAccess, Kind.UnseenCode])
+    assert_kinds("aws ec2 authorize-security-group-ingress --group-id sg-1", [Kind.PublicAccess])
+    assert_kinds("gcloud compute firewall-rules create allow-all", [Kind.PublicAccess])
+
+    // SSH forwarding
+    assert_kinds("ssh -R 8080:localhost:80 user@host", [Kind.PublicAccess, Kind.UnseenCode])
+    assert_kinds("ssh -L 8080:localhost:80 user@host", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("ssh -L 0.0.0.0:8080:localhost:80 user@host", [Kind.ExposesPort, Kind.UnseenCode])
+    assert_kinds("ssh -g -L 8080:localhost:80 user@host", [Kind.ExposesPort, Kind.UnseenCode])
+    assert_kinds("ssh -D 1080 user@host", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("ssh -D 0.0.0.0:1080 user@host", [Kind.ExposesPort, Kind.UnseenCode])
+
+    // nc, socat, docker, kubectl, php
+    assert_kinds("nc -l 9000", [Kind.ExposesPort, Kind.UnseenCode])
+    assert_kinds("nc -l 127.0.0.1 9000", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("socat TCP-LISTEN:8080,fork EXEC:/bin/cat", [Kind.ExposesPort, Kind.UnseenCode])
+    assert_kinds("socat TCP-LISTEN:8080,bind=127.0.0.1 EXEC:/bin/cat", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("socat UNIX-LISTEN:/tmp/s EXEC:/bin/cat", [Kind.UnseenCode])
+    assert_kinds("docker run -p 8080:80 nginx", [Kind.ExposesPort])
+    assert_kinds("docker run -p 127.0.0.1:8080:80 nginx", [Kind.OpensPort])
+    assert_kinds("docker run --network=host nginx", [Kind.ExposesPort])
+    assert_kinds("docker run -P nginx", [Kind.ExposesPort])
+    assert_kinds("docker compose up", [Kind.OpensPort])
+    assert_kinds("kubectl port-forward svc/web 8080:80", [Kind.OpensPort])
+    assert_kinds("kubectl port-forward --address 0.0.0.0 svc/web 8080:80", [Kind.ExposesPort])
+    assert_kinds("php -S 127.0.0.1:8000", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("php -S 0.0.0.0:8000", [Kind.ExposesPort, Kind.UnseenCode])
+
+    // Known dev servers
+    assert_kinds("vite", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("vite --host", [Kind.ExposesPort, Kind.UnseenCode])
+    assert_kinds("vite dev --host 127.0.0.1", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("vite --host=127.0.0.1", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("next dev", [Kind.ExposesPort, Kind.UnseenCode])
+    assert_kinds("flask run", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("fastapi dev", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("fastapi run", [Kind.ExposesPort, Kind.UnseenCode])
+    assert_kinds("hugo server", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("ollama serve", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("npm run dev", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("npm run dev -- --host 0.0.0.0", [Kind.ExposesPort, Kind.UnseenCode])
+
+    // Generic 0.0.0.0 detection
+    assert_kinds("myserver --host=0.0.0.0", [Kind.ExposesPort, Kind.UnseenCode])
+    // Code inspection for servers
+    assert_kinds("python3 -c 'app.run(port=5000)'", [Kind.OpensPort, Kind.UnseenCode])
+    assert_kinds("python3 -c 'app.run(host=\"0.0.0.0\")'", [Kind.ExposesPort, Kind.UnseenCode])
+}

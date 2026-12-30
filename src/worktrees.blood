@@ -1,0 +1,82 @@
+namespace bloodguard
+
+/// Finds the main checkout and linked git worktrees of the repository holding `dir`.
+pub fn find_worktrees(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let cur = trim_end_slashes(dir)
+    if cur.is_empty() {
+        return []
+    }
+    let git_path = ""
+    while true {
+        let candidate = if cur == "/" { "/.git" } else { "$cur/.git" }
+        let ex = try { std.sys.Fs.exists(candidate)? } catch { _ => false }
+        if ex {
+            git_path = move candidate
+            break
+        }
+        if rsplit_once_slash(cur) is .Some((parent, _)) {
+            if parent.is_empty() {
+                let root_ex = try { std.sys.Fs.exists("/.git")? } catch { _ => false }
+                if root_ex {
+                    git_path = "/.git"
+                }
+                break
+            }
+            cur = move parent
+        } else {
+            break
+        }
+    }
+    if git_path.is_empty() {
+        return []
+    }
+    let st = try { std.sys.Fs.stat(git_path)? } catch { _ => return [] }
+    let common = ""
+    if st.kind == std.sys.FileKind.Dir {
+        common = git_path.clone()
+    } else {
+        let .Some(target) = gitdir_points_to(git_path) else {
+            return []
+        }
+        // <main>/.git/worktrees/<name> -> parent().parent()
+        let .Some((p1, _)) = rsplit_once_slash(trim_end_slashes(target)) else { return [] }
+        let .Some((p2, _)) = rsplit_once_slash(trim_end_slashes(p1)) else { return [] }
+        common = move p2
+    }
+
+    let out: Vec<str> = []
+    if rsplit_once_slash(trim_end_slashes(common)) is .Some((main_dir, _)) {
+        if !main_dir.is_empty() {
+            out.push(move main_dir)
+        }
+    }
+
+    let wt_dir = "$common/worktrees"
+    let entries = try { std.sys.Fs.list(wt_dir)? } catch { _ => [] }
+    for entry in entries {
+        let record = "$wt_dir/${entry.name}"
+        let gitdir_file = "$record/gitdir"
+        let dot_git_raw = try { std.sys.Fs.read_text(gitdir_file)? } catch { _ => continue }
+        let dot_git = dot_git_raw.trim().clone()
+        if gitdir_points_to(dot_git) is .Some(back) {
+            let norm_back = std.path.normalize(back)
+            let norm_rec = std.path.normalize(record)
+            if norm_back == norm_rec {
+                if rsplit_once_slash(trim_end_slashes(dot_git)) is .Some((wt_root, _)) {
+                    out.push(move wt_root)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn gitdir_points_to(dot_git: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(dot_git)? } catch { _ => return .None }
+    let trimmed = text.trim()
+    if trimmed.starts_with("gitdir: ") {
+        .Some(trimmed[8..trimmed.len()].clone())
+    } else {
+        .None
+    }
+}

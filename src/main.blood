@@ -1,0 +1,16 @@
+namespace bloodguard
+
+pub fn exit_code_is_error(code: u8) -> bool {
+    code != 0u8
+}
+
+pub fn main() {
+    let code = provide { std.sys.Host } {
+        cli_run()
+    }
+    if exit_code_is_error(code) {
+        provide { std.os.Libc } {
+            std.os.exit(code)
+        }
+    }
+}

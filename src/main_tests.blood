@@ -1,0 +1,15 @@
+namespace bloodguard
+
+test "main: exit_code_is_error and cli_run returns 0 on help" {
+    assert !exit_code_is_error(0u8)
+    assert exit_code_is_error(1u8)
+    assert exit_code_is_error(2u8)
+
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("--help")
+        assert cli_run() == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Usage: bloodguard")
+    }
+}

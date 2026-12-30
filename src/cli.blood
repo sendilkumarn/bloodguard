@@ -1,0 +1,554 @@
+namespace bloodguard
+
+const MAX_SCRIPT_BYTES: u64 = 262144 // 256 KiB
+const MAX_CHECK_INPUT: u64 = 67108864 // 64 MiB
+
+/// Live ScriptReader backed by the host filesystem.
+pub layer DiskScripts: ScriptReader needs { std.sys.Fs } {
+    fn read_script(path: str) -> Option<str> {
+        let st = try { std.sys.Fs.stat(path)? } catch { _ => return .None }
+        if st.kind != std.sys.FileKind.File || st.len > MAX_SCRIPT_BYTES {
+            return .None
+        }
+        let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+        .Some(move text)
+    }
+}
+
+pub fn write_stdout(s: str) needs { std.sys.Stdio } fails { GuardError } {
+    try { std.sys.Stdio.write_out(s)? } catch { e => fail guard_err("stdout: $e") }
+}
+
+pub fn get_home() -> str needs { std.sys.Env } fails { GuardError } {
+    let .Some(h) = std.sys.Env.var("HOME") else {
+        fail guard_err("HOME is not set")
+    }
+    if !h.starts_with("/") {
+        fail guard_err("HOME is not an absolute path")
+    }
+    h
+}
+
+pub fn get_cwd() -> str needs { std.sys.Env, std.sys.Process } fails { GuardError } {
+    if std.sys.Env.var("PWD") is .Some(p) {
+        if p.starts_with("/") {
+            return p
+        }
+    }
+    let cmd = std.sys.command("/bin/pwd")
+    let out = try { std.sys.Process.run(cmd)? } catch { _ => fail guard_err("could not determine current working directory") }
+    out.stdout.trim().clone()
+}
+
+pub fn get_exe(cwd: str) -> str needs { std.sys.Env } {
+    let raw = if std.os.argv0_bytes() is .Some(b) {
+        try { b.to_str()? } catch { _ => "bloodguard" }
+    } else {
+        "bloodguard"
+    }
+    if raw.starts_with("/") {
+        return raw
+    }
+    if raw.contains("/") {
+        return std.path.normalize("$cwd/$raw")
+    }
+    raw
+}
+
+pub fn user_rules_path(home: str) -> str {
+    "$home/.config/bloodguard/rules.toml"
+}
+
+fn read_if_exists(path: str) -> Option<str> needs { std.sys.Fs } fails { GuardError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists {
+        return .None
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail guard_err("$path: could not read file"),
+        std.Malformed { .. } => fail guard_err("$path: invalid UTF-8"),
+    }
+    .Some(move text)
+}
+
+pub fn load_rules(home: str, project: Option<str>) -> Rules needs { std.sys.Fs } fails { GuardError } {
+    let path = user_rules_path(home)
+    let rules = if read_if_exists(path)? is .Some(text) {
+        try { rules_parse(text, home)? } catch { e => fail guard_err("$path: ${e.message}") }
+    } else {
+        // Fallback to diffguard rules if present
+        let dg_path = "$home/.config/diffguard/rules.toml"
+        if read_if_exists(dg_path)? is .Some(text) {
+            try { rules_parse(text, home)? } catch { e => fail guard_err("$dg_path: ${e.message}") }
+        } else {
+            rules_default()
+        }
+    }
+    if project is .Some(proj) {
+        let p_bg = "$proj/.bloodguard.toml"
+        if read_if_exists(p_bg)? is .Some(text) {
+            try { rules.tighten(text)? } catch { e => fail guard_err("$p_bg: ${e.message}") }
+        } else {
+            let p_dg = "$proj/.diffguard.toml"
+            if read_if_exists(p_dg)? is .Some(text) {
+                try { rules.tighten(text)? } catch { e => fail guard_err("$p_dg: ${e.message}") }
+            }
+        }
+    }
+    rules
+}
+
+fn live_context(cwd: str, project: str, home: str) -> Context needs { std.sys.Fs } {
+    let ctx = context_new(cwd, project, home)
+    ctx.worktrees = find_worktrees(project)
+    ctx
+}
+
+fn format_decision_reason(decision: Decision) -> str {
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while i < decision.reasons.len() && i < 5 {
+        let e = decision.reasons[i].effect
+        lines.push("${e.kind.describe()}: ${e.detail}")
+        i = i + 1
+    }
+    if decision.reasons.len() > 5 {
+        let more = decision.reasons.len() - 5
+        lines.push("and ${std.text.show(more)} more")
+    }
+    let advice = if decision.verdict == Verdict.Block {
+        " Do not look for another way to do this; ask the user."
+    } else {
+        ""
+    }
+    let joined = std.text.join(lines, "; ")
+    "bloodguard (${decision.verdict.name()}): $joined.$advice"
+}
+
+fn run_check(agent_opt: Option<AgentTarget>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let res = try {
+        check_inner(agent_opt)?
+        0u8
+    } catch { e => {
+        let msg = "bloodguard could not check this action, so it was blocked. ${e.message}"
+        if agent_opt == .Some(AgentTarget.Agy) {
+            if agy_hook_reply(Verdict.Block, msg) is .Some(reply) {
+                let _ = try { std.sys.Stdio.write_out("$reply\n")? } catch { _ => () }
+            }
+            std.sys.Stdio.eprintln(msg)
+            0u8
+        } else {
+            std.sys.Stdio.eprintln(msg)
+            2u8
+        }
+    } }
+    res
+}
+
+fn check_inner(agent_opt: Option<AgentTarget>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { GuardError } {
+    let raw_bytes = try { std.sys.Stdio.read_all_bytes(MAX_CHECK_INPUT)? } catch { e => fail guard_err("stdin read: $e") }
+    let text = try { raw_bytes.to_str()? } catch { _ => fail guard_err("stdin is not valid UTF-8") }
+    let raw = try { std.json.Value.parse(text)? } catch { e => fail guard_err("Unexpected input: $e") }
+
+    let resolved = if agent_opt is .Some(a) {
+        a
+    } else if raw.get_view("toolCall").is_some() {
+        AgentTarget.Agy
+    } else {
+        AgentTarget.Claude
+    }
+
+    let action_opt: Option<Action> = .None
+    let cwd = ""
+    let project = ""
+    let session_id = ""
+
+    match resolved {
+        AgentTarget.Claude => {
+            let tname = json_str_field(raw, "tool_name") ?? ""
+            if tname.is_empty() { fail guard_err("Unexpected input: missing tool_name") }
+            let tinput = try { raw.get("tool_input")? } catch { _ => fail guard_err("Unexpected input: missing tool_input") }
+            cwd = json_str_field(raw, "cwd") ?? ""
+            session_id = json_str_field(raw, "session_id") ?? ""
+            project = std.sys.Env.var("CLAUDE_PROJECT_DIR") ?? cwd.clone()
+            action_opt = claude_action_from_tool(tname, tinput)
+        }
+        AgentTarget.Codex => {
+            let tname = json_str_field(raw, "tool_name") ?? ""
+            if tname.is_empty() { fail guard_err("Unexpected input: missing tool_name") }
+            let tinput = try { raw.get("tool_input")? } catch { _ => fail guard_err("Unexpected input: missing tool_input") }
+            cwd = json_str_field(raw, "cwd") ?? ""
+            session_id = json_str_field(raw, "session_id") ?? ""
+            project = cwd.clone()
+            action_opt = codex_action_from_tool(tname, tinput)
+        }
+        AgentTarget.Agy => {
+            let tc = try { raw.get("toolCall")? } catch { _ => fail guard_err("Unexpected input: missing toolCall") }
+            let tname = json_str_field(tc, "name") ?? ""
+            if tname.is_empty() { fail guard_err("Unexpected input: missing toolCall.name") }
+            let targs = try { tc.get("args")? } catch { _ => std.json.Value.Null }
+            cwd = json_str_field(raw, "cwd") ?? ""
+            session_id = json_str_field(raw, "conversationId") ?? ""
+            let wp0 = ""
+            if raw.get_view("workspacePaths") is .Some(wp) {
+                if wp.at_view(0) is .Some(first) {
+                    wp0 = first.as_str() ?? ""
+                }
+            }
+            project = if !wp0.is_empty() { wp0 } else { cwd.clone() }
+            if cwd.is_empty() { cwd = project.clone() }
+            action_opt = agy_action_from_tool(tname, targs)
+        }
+    }
+
+    let .Some(action) = action_opt else {
+        return
+    }
+    let home = get_home()?
+    let rules = load_rules(home, .Some(project.clone()))?
+    let ctx = live_context(cwd, project, home)
+    let decision = provide { DiskScripts } {
+        decide(action, ctx, rules)
+    }
+    let reason_text = format_decision_reason(decision)
+    let reply_opt = match resolved {
+        AgentTarget.Claude => claude_hook_reply(decision.verdict, reason_text),
+        AgentTarget.Codex => codex_hook_reply(decision.verdict, reason_text),
+        AgentTarget.Agy => agy_hook_reply(decision.verdict, reason_text),
+    }
+    if reply_opt is .Some(reply) {
+        write_stdout("$reply\n")?
+        let no_log = std.sys.Env.var("DIFFGUARD_NO_LOG").is_some() || std.sys.Env.var("BLOODGUARD_NO_LOG").is_some()
+        if !no_log {
+            let _ = try { log_record(home, session_id, project, decision)? } catch { _ => () }
+        }
+    }
+}
+
+fn run_explain(command: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { GuardError } {
+    let home = get_home()?
+    let cwd = get_cwd()?
+    let ctx = live_context(cwd, cwd, home)
+    let report = provide { DiskScripts } {
+        analyze_findings(Action.Shell { command: command.clone() }, ctx)
+    }
+    let yours = load_rules(home, .Some(cwd.clone()))?
+    if report.effects.is_empty() {
+        write_stdout("Nothing risky recognized.\n")?
+    }
+    for f in report.effects {
+        let allowed = if f.allowed_by(yours) { "   (allowed by your rules)" } else { "" }
+        write_stdout("- ${f.effect.kind.describe()}: ${f.effect.detail}$allowed\n")?
+    }
+    write_stdout("\n")?
+    for m in all_modes() {
+        let mr = rules_from_mode(m)
+        let v = Verdict.Silent
+        for f in report.effects {
+            v = v.max(f.verdict(mr))
+        }
+        write_stdout("${pad_right(m.name(), 10)} ${v.name()}\n")?
+    }
+    let yv = Verdict.Silent
+    for f in report.effects {
+        yv = yv.max(f.verdict(yours))
+    }
+    write_stdout("${pad_right("your rules", 10)} ${yv.name()}\n")?
+}
+
+pub fn format_ports_json(shown: Vec<OpenPort>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(91u8)
+    let i: u64 = 0
+    while i < shown.len() {
+        if i > 0 { buf.push_byte(44u8) }
+        let p = shown[i]
+        buf.push_str("{\"address\":${std.json.encode(p.address)},\"port\":${std.text.show(p.port)},\"exposed\":${if p.exposed { "true" } else { "false" }},\"process\":")
+        if p.process is .Some(pr) {
+            let ag = if pr.agent is .Some(a) { std.json.encode(a.name()) } else { "null" }
+            buf.push_str("{\"pid\":${std.text.show(pr.pid)},\"name\":${std.json.encode(pr.name)},\"agent\":$ag}")
+        } else {
+            buf.push_str("null")
+        }
+        buf.push_byte(125u8)
+        i = i + 1
+    }
+    buf.push_byte(93u8)
+    let raw = try { buf.to_str()? } catch { _ => "[]" }
+    try { std.json.format_pretty(raw)? } catch { _ => raw }
+}
+
+pub fn filter_ports(move ports: Vec<OpenPort>, all: bool) -> (Vec<OpenPort>, u64) {
+    let unknown: u64 = 0
+    let shown: Vec<OpenPort> = []
+    for p in move ports {
+        let has_proc = p.process.is_some()
+        if !has_proc {
+            unknown = unknown + 1
+        }
+        let has_agent = if p.process is .Some(pr) { pr.agent.is_some() } else { false }
+        if all || has_agent {
+            shown.push(move p)
+        }
+    }
+    (move shown, unknown)
+}
+
+fn run_ports(all: bool, json_out: bool) needs { std.sys.Process, std.sys.Stdio } fails { GuardError } {
+    let ports = list_open_ports()?
+    let (shown, unknown) = filter_ports(move ports, all)
+    if json_out {
+        let pretty = format_ports_json(shown)
+        write_stdout("$pretty\n")?
+        return
+    }
+    if shown.is_empty() {
+        write_stdout("No open ports found that an agent is responsible for.\n")?
+    } else {
+        write_stdout("${pad_right("PORT", 6)} ${pad_right("REACHABLE FROM", 17)} ${pad_right("PROCESS", 24)} OPENED BY\n")?
+    }
+    for p in shown {
+        let reach = if p.exposed { "the network" } else { "this machine" }
+        let proc_str = if p.process is .Some(pr) {
+            "${pr.name} (pid ${std.text.show(pr.pid)})"
+        } else {
+            "unknown"
+        }
+        let by = if p.process is .Some(pr) {
+            if pr.agent is .Some(a) {
+                match a {
+                    AgentOrigin.Itself => "the agent itself",
+                    AgentOrigin.Child => "an agent",
+                    AgentOrigin.LeftRunning => "an agent, no longer attached to it",
+                }
+            } else {
+                "not an agent"
+            }
+        } else {
+            "another user"
+        }
+        write_stdout("${pad_right(std.text.show(p.port), 6)} ${pad_right(reach, 17)} ${pad_right(proc_str, 24)} $by\n")?
+    }
+    if unknown > 0 && !all {
+        write_stdout("\n${std.text.show(unknown)} more belong to other users or the system, so we can't tell who opened them.\n")?
+    }
+}
+
+fn print_help() needs { std.sys.Stdio } fails { GuardError } {
+    write_stdout("bloodguard 0.1.0\nCatches common dangerous actions by coding agents\n\nUsage: bloodguard <COMMAND>\n\nCommands:\n  scan       Look for risky actions in past agent sessions\n  explain    Show what a shell command would do and how each mode treats it\n  ports      Show open ports that an agent is responsible for\n  init       Connect to a coding agent\n  uninstall  Disconnect from a coding agent\n  doctor     Check that the connection to your coding agents works\n  log        Show what was recently asked about or blocked\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n")?
+}
+
+pub fn cli_run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        let _ = try { print_help()? } catch { _ => () }
+        return 0u8
+    }
+    if args[0] == "-V" || args[0] == "--version" {
+        let _ = try { write_stdout("bloodguard 0.1.0\n")? } catch { _ => () }
+        return 0u8
+    }
+    let sub = args[0]
+    let rest = vec_slice_from(args, 1)
+
+    if sub == "check" {
+        let agent_opt: Option<AgentTarget> = .None
+        let i: u64 = 0
+        while i < rest.len() {
+            if rest[i] == "--agent" && i + 1 < rest.len() {
+                if agent_target_from_name(rest[i + 1]) is .Some(a) {
+                    agent_opt = .Some(a)
+                }
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+        }
+        return run_check(agent_opt)
+    }
+
+    let res = try {
+        dispatch_subcommand(sub, rest)?
+        0u8
+    } catch { e => {
+        std.sys.Stdio.eprintln("bloodguard: ${e.message}")
+        1u8
+    } }
+    res
+}
+
+fn dispatch_subcommand(sub: str, rest: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { GuardError } {
+    if sub == "explain" {
+        if rest.is_empty() {
+            fail guard_err("usage: bloodguard explain '<command>'")
+        }
+        run_explain(rest[0])?
+        return
+    }
+    if sub == "ports" {
+        let all = false
+        let json_out = false
+        for a in rest {
+            if a == "--all" { all = true }
+            else if a == "--json" { json_out = true }
+            else { fail guard_err("unknown option `$a` for `ports`") }
+        }
+        run_ports(all, json_out)?
+        return
+    }
+    if sub == "log" {
+        let num: u64 = 20
+        let i: u64 = 0
+        while i < rest.len() {
+            if (rest[i] == "-n" || rest[i] == "--number") && i + 1 < rest.len() {
+                num = try { std.num.parse_u64(rest[i + 1])? } catch { _ => fail guard_err("invalid number: ${rest[i + 1]}") }
+                i = i + 2
+            } else {
+                fail guard_err("unknown option `${rest[i]}` for `log`")
+            }
+        }
+        let home = get_home()?
+        log_show(home, num)?
+        return
+    }
+    if sub == "init" {
+        let agent = AgentScope.Claude
+        let project = false
+        let mode = Mode.Balanced
+        let dry_run = false
+        let i: u64 = 0
+        while i < rest.len() {
+            let a = rest[i]
+            if a == "--agent" && i + 1 < rest.len() {
+                let .Some(sc) = agent_scope_from_name(rest[i + 1]) else {
+                    fail guard_err("unknown agent `${rest[i + 1]}`")
+                }
+                agent = sc
+                i = i + 2
+            } else if a == "--project" {
+                project = true
+                i = i + 1
+            } else if a == "--mode" && i + 1 < rest.len() {
+                let .Some(m) = mode_from_name(rest[i + 1]) else {
+                    fail guard_err("unknown mode `${rest[i + 1]}`")
+                }
+                mode = m
+                i = i + 2
+            } else if a == "--dry-run" {
+                dry_run = true
+                i = i + 1
+            } else {
+                fail guard_err("unknown option `$a` for `init`")
+            }
+        }
+        let home = get_home()?
+        let cwd = get_cwd()?
+        let exe = get_exe(cwd)
+        setup_init(agent, project, mode, dry_run, home, cwd, exe)?
+        return
+    }
+    if sub == "uninstall" {
+        let agent = AgentScope.Claude
+        let project = false
+        let i: u64 = 0
+        while i < rest.len() {
+            let a = rest[i]
+            if a == "--agent" && i + 1 < rest.len() {
+                let .Some(sc) = agent_scope_from_name(rest[i + 1]) else {
+                    fail guard_err("unknown agent `${rest[i + 1]}`")
+                }
+                agent = sc
+                i = i + 2
+            } else if a == "--project" {
+                project = true
+                i = i + 1
+            } else {
+                fail guard_err("unknown option `$a` for `uninstall`")
+            }
+        }
+        let home = get_home()?
+        let cwd = get_cwd()?
+        setup_uninstall(agent, project, home, cwd)?
+        return
+    }
+    if sub == "doctor" {
+        let agent_opt: Option<AgentScope> = .None
+        let json_out = false
+        let i: u64 = 0
+        while i < rest.len() {
+            let a = rest[i]
+            if a == "--agent" && i + 1 < rest.len() {
+                let .Some(sc) = agent_scope_from_name(rest[i + 1]) else {
+                    fail guard_err("unknown agent `${rest[i + 1]}`")
+                }
+                agent_opt = .Some(sc)
+                i = i + 2
+            } else if a == "--json" {
+                json_out = true
+                i = i + 1
+            } else {
+                fail guard_err("unknown option `$a` for `doctor`")
+            }
+        }
+        let home = get_home()?
+        let cwd = get_cwd()?
+        let healthy = setup_doctor(agent_opt, json_out, home, cwd)?
+        if !healthy {
+            fail guard_err("doctor found issues")
+        }
+        return
+    }
+    if sub == "scan" {
+        let agent = AgentScope.Claude
+        let mode_opt: Option<Mode> = .None
+        let compare_opt: Option<str> = .None
+        let privacy = false
+        let json_out = false
+        let path_opt: Option<str> = .None
+        let examples: u64 = 3
+        let i: u64 = 0
+        while i < rest.len() {
+            let a = rest[i]
+            if a == "--agent" && i + 1 < rest.len() {
+                let .Some(sc) = agent_scope_from_name(rest[i + 1]) else {
+                    fail guard_err("unknown agent `${rest[i + 1]}`")
+                }
+                agent = sc
+                i = i + 2
+            } else if a == "--mode" && i + 1 < rest.len() {
+                let .Some(m) = mode_from_name(rest[i + 1]) else {
+                    fail guard_err("unknown mode `${rest[i + 1]}`")
+                }
+                mode_opt = .Some(m)
+                i = i + 2
+            } else if a == "--compare" && i + 1 < rest.len() {
+                compare_opt = .Some(rest[i + 1].clone())
+                i = i + 2
+            } else if a == "--privacy" {
+                privacy = true
+                i = i + 1
+            } else if a == "--json" {
+                json_out = true
+                i = i + 1
+            } else if a == "--path" && i + 1 < rest.len() {
+                path_opt = .Some(rest[i + 1].clone())
+                i = i + 2
+            } else if a == "--examples" && i + 1 < rest.len() {
+                examples = try { std.num.parse_u64(rest[i + 1])? } catch { _ => fail guard_err("invalid examples count: ${rest[i + 1]}") }
+                i = i + 2
+            } else {
+                fail guard_err("unknown option `$a` for `scan`")
+            }
+        }
+        if compare_opt.is_some() && mode_opt.is_some() {
+            fail guard_err("--compare cannot be combined with --mode")
+        }
+        if privacy && (compare_opt.is_some() || mode_opt.is_some()) {
+            fail guard_err("--privacy cannot be combined with --compare or --mode")
+        }
+        let home = get_home()?
+        scan_run(agent, mode_opt, path_opt, examples, compare_opt, privacy, json_out, home)?
+        return
+    }
+    fail guard_err("unknown command `$sub`. Run `bloodguard --help` for usage.")
+}

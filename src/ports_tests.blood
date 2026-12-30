@@ -1,0 +1,80 @@
+namespace bloodguard
+
+test "ports: ip normalization, loopback check, agent program detection, attribution, and lsof" {
+    assert normalize_ip("::ffff:127.0.0.1") == "127.0.0.1"
+    assert normalize_ip("::FFFF:192.168.1.5") == "192.168.1.5"
+    assert normalize_ip("::1") == "::1"
+
+    assert is_loopback_ip("127.0.0.1")
+    assert is_loopback_ip("127.0.1.1")
+    assert is_loopback_ip("::1")
+    assert !is_loopback_ip("0.0.0.0")
+    assert !is_loopback_ip("::")
+    assert !is_loopback_ip("192.168.1.5")
+
+    assert !make_open_port("::ffff:127.0.0.1", 8000, .None).exposed
+    assert make_open_port("0.0.0.0", 8000, .None).exposed
+    assert make_open_port("::", 8000, .None).exposed
+
+    assert is_agent_program("claude", "/usr/local/bin/claude")
+    assert is_agent_program("node", "/opt/bin/codex")
+    assert is_agent_program("codex", "/opt/codex")
+    assert is_agent_program("agy", "/usr/bin/agy")
+    assert is_agent_program("antigravity", "/app/antigravity")
+    assert is_agent_program("node", "/Users/u/.local/share/claude/versions/2.1.300")
+    assert !is_agent_program("python3", "/usr/bin/python3")
+
+    assert AgentOrigin.Itself.name() == "itself"
+    assert AgentOrigin.Child.name() == "child"
+    assert AgentOrigin.LeftRunning.name() == "left_running"
+
+    // Attribution with normal hierarchy + cycle safety
+    let procs: Map<u64, ProcInfo> = Map.new()
+    procs.insert(1, ProcInfo { parent: 0, is_agent: false })
+    procs.insert(10, ProcInfo { parent: 1, is_agent: true })
+    procs.insert(20, ProcInfo { parent: 10, is_agent: false })
+    procs.insert(30, ProcInfo { parent: 1, is_agent: false })
+    procs.insert(40, ProcInfo { parent: 41, is_agent: false })
+    procs.insert(41, ProcInfo { parent: 40, is_agent: false })
+
+    assert attribute_process(10, false, procs) == .Some(AgentOrigin.Itself)
+    assert attribute_process(20, true, procs) == .Some(AgentOrigin.Child)
+    assert attribute_process(30, true, procs) == .Some(AgentOrigin.LeftRunning)
+    assert attribute_process(30, false, procs) == .None
+    assert attribute_process(40, false, procs) == .None
+
+    // Exact 64-hop parent chain boundary (hop 63 found, hop 64 capped)
+    let chain: Map<u64, ProcInfo> = Map.new()
+    chain.insert(100, ProcInfo { parent: 0, is_agent: true })
+    let cid: u64 = 101
+    while cid <= 165 {
+        chain.insert(cid, ProcInfo { parent: cid - 1, is_agent: false })
+        cid = cid + 1
+    }
+    assert attribute_process(163, false, chain) == .Some(AgentOrigin.Child)
+    assert attribute_process(164, false, chain) == .None
+
+    // Full lsof parsing (including unclosed '[' host not stripped)
+    let sockets = "p30\ncpython3\nPTCP\nn*:8000\nPTCP\nn[::1]:8001\np10\ncclaude\nn127.0.0.1:9000\np9\ncpostgres\nn127.0.0.1:5432\np9\ncweird\nn[::1:7000\n"
+    let ps_out = "    1     0 /sbin/launchd\n   10     1 /Users/u/.local/bin/claude\n   20    10 /bin/zsh\n   30    20 /usr/bin/python3\n    9     1 postgres\n"
+    let ports = parse_lsof_ports(sockets, ps_out)
+    assert ports.len() == 5
+    assert ports[4].address == "[::1"
+    assert ports[0].port == 8000 && ports[0].exposed
+    if ports[0].process is .Some(pr) { assert pr.agent == .Some(AgentOrigin.Child) } else { assert false }
+    assert ports[1].port == 8001 && !ports[1].exposed && ports[1].address == "::1"
+    assert ports[3].address == "127.0.0.1"
+    if ports[2].process is .Some(pr) { assert pr.agent == .Some(AgentOrigin.Itself) } else { assert false }
+    if ports[3].process is .Some(pr) { assert pr.agent == .None } else { assert false }
+
+    // Sort & dedup removes exact duplicates and sorts by port
+    let raw_ports: Vec<OpenPort> = [
+        make_open_port("127.0.0.1", 8080, .None),
+        make_open_port("127.0.0.1", 3000, .None),
+        make_open_port("127.0.0.1", 8080, .None),
+    ]
+    let sorted = sort_and_dedup_ports(move raw_ports)
+    assert sorted.len() == 2
+    assert sorted[0].port == 3000
+    assert sorted[1].port == 8080
+}
