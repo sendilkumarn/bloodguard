@@ -1,0 +1,100 @@
+name: Nightly
+
+on:
+  schedule:
+    # Daily at 02:00 UTC
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Nightly Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Test and build release binary
+        run: |
+          blood check
+          blood test
+          blood build --release -o bloodguard
+          chmod +x bloodguard
+          ./bloodguard --version
+
+      - name: Package nightly tarball
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -czf "dist/bloodguard-nightly-${{ matrix.target }}.tar.gz" bloodguard LICENSE README.md
+
+      - name: Upload nightly artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    name: Publish Nightly Prerelease
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download nightly artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: nightly-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: nightly-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'nightly-assets/*'
+
+      - name: Update rolling nightly tag
+        run: |
+          git tag -f nightly HEAD
+          git push -f origin nightly
+
+      - name: Publish Nightly Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly
+          name: Nightly Build
+          body: "Automated rolling nightly build from `main` (${{ github.sha }})."
+          prerelease: true
+          files: nightly-assets/*
