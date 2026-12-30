@@ -25,19 +25,11 @@ jobs:
             deb_arch: amd64
             build_linux_pkgs: true
             build_flatpak: true
-            build_macos_pkg: false
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             deb_arch: arm64
             build_linux_pkgs: true
             build_flatpak: false
-            build_macos_pkg: false
-          - os: macos-15
-            target: aarch64-apple-darwin
-            deb_arch: ''
-            build_linux_pkgs: false
-            build_flatpak: false
-            build_macos_pkg: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -98,13 +90,6 @@ jobs:
           flatpak build-bundle flatpak-repo \
             "dist/bloodguard-${{ steps.meta.outputs.version }}-x86_64.flatpak" \
             io.github.sendilkumarn.bloodguard
-
-      - name: Package .pkg (macOS)
-        if: matrix.build_macos_pkg
-        shell: bash
-        run: |
-          VERSION="${{ steps.meta.outputs.version }}" ARCH=arm64 BINARY=./bloodguard OUT_DIR=dist \
-            sh packaging/macos/build-pkg.sh
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
