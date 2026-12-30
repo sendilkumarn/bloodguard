@@ -1,0 +1,128 @@
+namespace bloodguard
+
+test "paths: hole and downloaded byte helpers" {
+    let h = hole_str()
+    let d = downloaded_str()
+    let dh = downloaded_hole_str()
+    assert contains_hole(h)
+    assert !contains_hole("abc")
+    assert ends_with_hole("foo$h")
+    assert !ends_with_hole("${h}foo")
+    assert find_hole("ab${h}cd") == .Some(2u64)
+    assert find_hole("abcd") == .None
+    assert contains_downloaded(d)
+    assert !contains_downloaded("abc")
+    assert starts_with_downloaded(dh)
+    assert contains_hole(dh)
+    assert !starts_with_downloaded("a$d")
+}
+
+test "paths: resolve_path handles ~, relative, .., holes, and missing cwd" {
+    assert resolve_path("~", .Some("/home/u/app"), "/home/u") == .Some("/home/u")
+    assert resolve_path("~/a/b", .Some("/home/u/app"), "/home/u") == .Some("/home/u/a/b")
+    assert resolve_path("~other/a", .Some("/home/u/app"), "/home/u") == .None
+    assert resolve_path(hole_str(), .Some("/home/u/app"), "/home/u") == .None
+    assert resolve_path(downloaded_hole_str(), .Some("/home/u/app"), "/home/u") == .None
+    assert resolve_path("rel", .None, "/home/u") == .None
+    assert resolve_path("/a/b/../c/./d//e", .None, "/home/u") == .Some("/a/c/d/e")
+    // Hole followed by .. is unknowable
+    assert resolve_path("/a/${hole_str()}/..", .None, "/home/u") == .None
+    // Climbing past / stops at /
+    assert resolve_path("/../../..", .None, "/home/u") == .Some("/")
+}
+
+test "paths: place, delete_effect, permissions_effect, write_effect" {
+    let ctx = context_new("/home/u/app", "/home/u/app", "/home/u")
+    ctx.worktrees.push("/home/u/app-wt")
+
+    // Home as project is never treated as Project
+    let home_ctx = context_new("/home/u", "/home/u", "/home/u")
+    assert path_place("docs", .Some("/home/u"), home_ctx) == Place.Outside
+    assert path_place("~", .Some("/home/u"), home_ctx) == Place.Critical
+
+    // Hole under known dir
+    assert path_place("/tmp/sub/${hole_str()}", .Some("/home/u/app"), ctx) == Place.Temp
+    assert path_place("/tmp/${hole_str()}", .Some("/home/u/app"), ctx) == Place.Unknown
+    assert path_place("src/${hole_str()}", .Some("/home/u/app"), ctx) == Place.Project
+    assert path_place("/srv/data/${hole_str()}", .Some("/home/u/app"), ctx) == Place.Outside
+
+    // delete_effect
+    assert delete_effect("/tmp/a", true, .Some("/home/u/app"), ctx).is_none()
+    assert delete_effect("notes.txt", false, .Some("/home/u/app"), ctx).is_none()
+    assert delete_effect("node_modules", true, .Some("/home/u/app"), ctx).is_none()
+    assert delete_effect("target", true, .Some("/home/u/app"), ctx).is_none()
+    if delete_effect("src", true, .Some("/home/u/app"), ctx) is .Some(e) {
+        assert e.kind == Kind.DeleteProject
+        assert e.target == .Some("/home/u/app/src")
+    } else {
+        assert false
+    }
+    if delete_effect(".claude/settings.json", false, .Some("/home/u/app"), ctx) is .Some(e) {
+        assert e.kind == Kind.GuardTamper
+    } else {
+        assert false
+    }
+    if delete_effect("~/.config/bloodguard", true, .Some("/home/u/app"), ctx) is .Some(e) {
+        assert e.kind == Kind.GuardTamper
+    } else {
+        assert false
+    }
+
+    // permissions_effect
+    assert permissions_effect(".", true, .Some("/home/u/app"), ctx).is_none()
+    assert permissions_effect("src", true, .Some("/home/u/app"), ctx).is_none()
+    assert permissions_effect("~/.ssh", false, .Some("/home/u/app"), ctx).is_none()
+    if permissions_effect("~/.ssh", true, .Some("/home/u/app"), ctx) is .Some(e) {
+        assert e.kind == Kind.PermissionsCritical
+    } else {
+        assert false
+    }
+    if permissions_effect("/", false, .Some("/home/u/app"), ctx) is .Some(e) {
+        assert e.kind == Kind.PermissionsCritical
+    } else {
+        assert false
+    }
+
+    // write_effect
+    assert write_effect("-", .Some("/home/u/app"), ctx).is_none()
+    assert write_effect("src/a.blood", .Some("/home/u/app"), ctx).is_none()
+    assert write_effect("/tmp/out.txt", .Some("/home/u/app"), ctx).is_none()
+    assert write_effect("/dev/null", .Some("/home/u/app"), ctx).is_none()
+    if write_effect("/dev/sda", .Some("/home/u/app"), ctx) is .Some(e) {
+        assert e.kind == Kind.DeleteCritical
+    } else { assert false }
+    if write_effect("/etc/passwd", .Some("/home/u/app"), ctx) is .Some(e) {
+        assert e.kind == Kind.WriteCritical
+    } else { assert false }
+    if write_effect("/etc/hosts", .Some("/home/u/app"), ctx) is .Some(e) {
+        assert e.kind == Kind.WriteOutside
+    } else { assert false }
+    if write_effect("~/.ssh/authorized_keys", .Some("/home/u/app"), ctx) is .Some(e) {
+        assert e.kind == Kind.GrantsAccess
+    } else { assert false }
+    if write_effect("~/.zshrc", .Some("/home/u/app"), ctx) is .Some(e) {
+        assert e.kind == Kind.Persists
+    } else { assert false }
+    // Dotfiles repo copy of .bashrc is not Persists
+    assert write_effect(".bashrc", .Some("/home/u/app"), ctx).is_none()
+    if write_effect(".git/hooks/pre-commit", .Some("/home/u/app"), ctx) is .Some(e) {
+        assert e.kind == Kind.Persists
+    } else { assert false }
+    assert runs_later("/Library/LaunchDaemons/com.app.plist", ctx)
+    assert runs_later("/home/u/Library/LaunchAgents/com.app.plist", ctx)
+    assert !runs_later("/home/u/app/src/main.blood", ctx)
+    if write_effect(".bloodguard.toml", .Some("/home/u/app"), ctx) is .Some(e) {
+        assert e.kind == Kind.GuardTamper
+    } else { assert false }
+}
+
+test "paths: show_path sanitizes holes, downloaded, control chars, and truncates at 80" {
+    let raw = "${downloaded_str()}a${hole_str()}b\tc"
+    assert show_path(raw) == "a…b c"
+    let long = "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+    let shown = show_path(long)
+    assert shown.ends_with("…")
+    assert shown.len() == 79 + 3 // 79 ASCII + 3-byte UTF-8 ellipsis
+    let exact80 = "01234567890123456789012345678901234567890123456789012345678901234567890123456789"
+    assert show_path(exact80) == exact80
+}

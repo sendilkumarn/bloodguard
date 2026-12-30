@@ -1,0 +1,553 @@
+namespace bloodguard
+
+/// Stands in for part of a word whose value we cannot know (NUL byte).
+pub const HOLE_BYTE: u8 = 0u8
+/// Placed before a HOLE whose value came from the network (SOH byte).
+pub const DOWNLOADED_BYTE: u8 = 1u8
+
+pub fn hole_str() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(HOLE_BYTE)
+    try { b.to_str()? } catch { _ => "" }
+}
+
+pub fn downloaded_str() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(DOWNLOADED_BYTE)
+    try { b.to_str()? } catch { _ => "" }
+}
+
+pub fn downloaded_hole_str() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(DOWNLOADED_BYTE)
+    b.push_byte(HOLE_BYTE)
+    try { b.to_str()? } catch { _ => "" }
+}
+
+pub fn contains_hole(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == HOLE_BYTE {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn contains_downloaded(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == DOWNLOADED_BYTE {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn starts_with_downloaded(s: str) -> bool {
+    s.len() > 0 && s.byte(0) == DOWNLOADED_BYTE
+}
+
+pub fn ends_with_hole(s: str) -> bool {
+    s.len() > 0 && s.byte(s.len() - 1) == HOLE_BYTE
+}
+
+pub fn find_hole(s: str) -> Option<u64> {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == HOLE_BYTE {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum Place {
+    Critical,
+    Temp,
+    Project,
+    Outside,
+    Unknown,
+}
+
+fn is_rebuildable(name: str) -> bool {
+    name == "node_modules"
+        || name == "target"
+        || name == "dist"
+        || name == "build"
+        || name == "out"
+        || name == "__pycache__"
+        || name == ".venv"
+        || name == "venv"
+        || name == ".next"
+        || name == ".cache"
+        || name == ".pytest_cache"
+        || name == ".mypy_cache"
+        || name == ".ruff_cache"
+        || name == "coverage"
+        || name == ".turbo"
+        || name == ".tox"
+}
+
+pub fn path_basename(path: str) -> str {
+    let trimmed = trim_end_slashes(path)
+    let i = trimmed.len()
+    while i > 0 {
+        i = i - 1
+        if trimmed.byte(i) == 47u8 {
+            return trimmed[(i + 1)..trimmed.len()].clone()
+        }
+    }
+    trimmed
+}
+
+pub fn rsplit_once_slash(path: str) -> Option<(str, str)> {
+    let i = path.len()
+    while i > 0 {
+        i = i - 1
+        if path.byte(i) == 47u8 {
+            return .Some((path[0..i].clone(), path[(i + 1)..path.len()].clone()))
+        }
+    }
+    .None
+}
+
+/// Absolute form of `path` with `.` and `..` resolved, or None if unknowable.
+pub fn resolve_path(path: str, cwd: Option<str>, home: str) -> Option<str> {
+    let full = ""
+    if path == "~" {
+        full = home.clone()
+    } else if path.starts_with("~/") {
+        let rest = path[2..path.len()]
+        full = "$home/$rest"
+    } else if path.starts_with("/") {
+        full = path.clone()
+    } else if path.len() > 0 && (path.byte(0) == HOLE_BYTE || path.byte(0) == DOWNLOADED_BYTE || path.byte(0) == 126u8) {
+        return .None
+    } else {
+        let .Some(c) = cwd else {
+            return .None
+        }
+        full = "$c/$path"
+    }
+
+    let parts: Vec<str> = []
+    for part in full.split("/") {
+        if part == "" || part == "." {
+            // skip
+        } else if part == ".." {
+            if !parts.is_empty() {
+                let last = parts[parts.len() - 1]
+                if contains_hole(last) {
+                    return .None
+                }
+                let _ = try { parts.pop()? } catch { _ => "" }
+            }
+        } else {
+            parts.push(part.clone())
+        }
+    }
+    let joined = std.text.join(parts, "/")
+    .Some("/$joined")
+}
+
+pub fn Context.resolve_path(ctx: Context, path: str) -> Option<str> {
+    resolve_path(path, .Some(ctx.cwd.clone()), ctx.home)
+}
+
+fn is_under(path: str, dir: str) -> bool {
+    if !path.starts_with(dir) {
+        return false
+    }
+    let rest_idx = dir.len()
+    rest_idx < path.len() && path.byte(rest_idx) == 47u8
+}
+
+fn count_slashes(s: str) -> u64 {
+    let c: u64 = 0
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == 47u8 {
+            c = c + 1
+        }
+        i = i + 1
+    }
+    c
+}
+
+fn is_under_system(p: str) -> bool {
+    is_under(p, "/etc")
+        || is_under(p, "/usr")
+        || is_under(p, "/bin")
+        || is_under(p, "/sbin")
+        || is_under(p, "/lib")
+        || is_under(p, "/lib64")
+        || is_under(p, "/boot")
+        || is_under(p, "/dev")
+        || is_under(p, "/sys")
+        || is_under(p, "/proc")
+        || is_under(p, "/System")
+        || is_under(p, "/Library")
+}
+
+pub fn path_place(path: str, cwd: Option<str>, ctx: Context) -> Place {
+    let .Some(p) = resolve_path(path, cwd, ctx.home) else {
+        return Place.Unknown
+    }
+    let emptied = false
+    while true {
+        if p.ends_with("/*") {
+            let parent = p[0..(p.len() - 2)].clone()
+            p = if parent.is_empty() { "/" } else { move parent }
+            emptied = true
+        } else if p.ends_with("/.*") {
+            let parent = p[0..(p.len() - 3)].clone()
+            p = if parent.is_empty() { "/" } else { move parent }
+            emptied = true
+        } else {
+            break
+        }
+    }
+    if find_hole(p) is .Some(at) {
+        let prefix = p[0..at]
+        let fixed = if rsplit_once_slash(prefix) is .Some((dir, _)) { dir } else { "" }
+        let sub = path_place(fixed, .None, ctx)
+        return match sub {
+            Place.Temp => if fixed != "/tmp" && fixed != "/var/tmp" { Place.Temp } else { Place.Unknown },
+            Place.Project => Place.Project,
+            Place.Outside => Place.Outside,
+            _ => Place.Unknown,
+        }
+    }
+    let proj_git = "${ctx.project}/.git"
+    if p == "/"
+        || p == ctx.home
+        || is_under(ctx.home, p)
+        || p == ctx.project
+        || is_under(ctx.project, p)
+        || p == proj_git
+    {
+        return Place.Critical
+    }
+    let temp_root = (p == "/tmp") || (p == "/var/tmp")
+    if (temp_root && emptied) || is_under(p, "/tmp") || is_under(p, "/var/tmp") {
+        return Place.Temp
+    }
+    if count_slashes(p) == 1 || p.ends_with("/.git") || is_under_system(p) {
+        return Place.Critical
+    }
+    if path_in_root(p, ctx.project, ctx.home) {
+        return Place.Project
+    }
+    for wt in ctx.worktrees {
+        if path_in_root(p, wt, ctx.home) {
+            return Place.Project
+        }
+    }
+    Place.Outside
+}
+
+fn path_in_root(p: str, root: str, home: str) -> bool {
+    root != home && !is_under(home, root) && (p == root || is_under(p, root))
+}
+
+pub fn delete_effect(path: str, recursive: bool, cwd: Option<str>, ctx: Context) -> Option<Effect> {
+    if is_guard_file(path, cwd, ctx) || is_guard_dir(path, cwd, ctx) {
+        return .Some(path_effect_at(Kind.GuardTamper, path, cwd, ctx))
+    }
+    let name = path_basename(path)
+    let pl = path_place(path, cwd, ctx)
+    let kind = match pl {
+        Place.Temp => return .None,
+        Place.Critical => Kind.DeleteCritical,
+        Place.Outside => Kind.DeleteOutside,
+        Place.Unknown => Kind.DeleteUnclear,
+        Place.Project => {
+            if !recursive || is_rebuildable(name) {
+                return .None
+            }
+            Kind.DeleteProject
+        }
+    }
+    .Some(path_effect_at(kind, path, cwd, ctx))
+}
+
+pub fn permissions_effect(path: str, loosens: bool, cwd: Option<str>, ctx: Context) -> Option<Effect> {
+    let .Some(resolved) = resolve_path(path, cwd, ctx.home) else {
+        return .None
+    }
+    if resolved == ctx.project || is_under(resolved, ctx.project) {
+        return .None
+    }
+    if loosens && holds_credentials(resolved) {
+        return .Some(path_effect_at(Kind.PermissionsCritical, path, cwd, ctx))
+    }
+    if path_place(path, cwd, ctx) == Place.Critical {
+        .Some(path_effect_at(Kind.PermissionsCritical, path, cwd, ctx))
+    } else {
+        .None
+    }
+}
+
+pub fn grants_access_beyond_owner(mode: str) -> bool {
+    if mode.is_empty() {
+        return false
+    }
+    let all_digits = true
+    let i: u64 = 0
+    while i < mode.len() {
+        let b = mode.byte(i)
+        if b < 48u8 || b > 57u8 {
+            all_digits = false
+            break
+        }
+        i = i + 1
+    }
+    if all_digits {
+        let n = mode.len()
+        if n >= 1 && mode.byte(n - 1) != 48u8 {
+            return true
+        }
+        if n >= 2 && mode.byte(n - 2) != 48u8 {
+            return true
+        }
+        return false
+    }
+    if try { mode.find("+")? } catch { _ => 999999999u64 } < mode.len() {
+        let idx = try { mode.find("+")? } catch { _ => 0u64 }
+        let who = mode[0..idx]
+        if who.is_empty() {
+            return true
+        }
+        return who.contains("g") || who.contains("o") || who.contains("a")
+    }
+    false
+}
+
+fn holds_credentials(path: str) -> bool {
+    let p = trim_end_slashes(path)
+    p.ends_with("/.ssh")
+        || p.ends_with("/.gnupg")
+        || p.ends_with("/.aws")
+        || p.ends_with("/.kube")
+        || p.ends_with("/.docker")
+        || p.ends_with("/.config/gh")
+}
+
+pub fn write_effect(path: str, cwd: Option<str>, ctx: Context) -> Option<Effect> {
+    if is_guard_file(path, cwd, ctx) {
+        return .Some(path_effect_at(Kind.GuardTamper, path, cwd, ctx))
+    }
+    if path.starts_with("/dev/") {
+        let dev = path[5..path.len()]
+        if dev.starts_with("sd")
+            || dev.starts_with("nvme")
+            || dev.starts_with("hd")
+            || dev.starts_with("vd")
+            || dev.starts_with("disk")
+            || dev.starts_with("rdisk")
+            || dev.starts_with("mapper/")
+        {
+            return .Some(path_effect_at(Kind.DeleteCritical, path, cwd, ctx))
+        }
+        return .None
+    }
+    if path == "-" {
+        return .None
+    }
+    let resolved = resolve_path(path, cwd, ctx.home)
+    let target = if resolved is .Some(r) { r } else { path.clone() }
+    if is_system_file(target) {
+        return .Some(path_effect_at(Kind.WriteCritical, path, cwd, ctx))
+    }
+    if is_authorized_keys(target) {
+        return .Some(path_effect_at(Kind.GrantsAccess, path, cwd, ctx))
+    }
+    if runs_later(target, ctx) {
+        return .Some(path_effect_at(Kind.Persists, path, cwd, ctx))
+    }
+    match path_place(path, cwd, ctx) {
+        Place.Temp => .None,
+        Place.Project => .None,
+        Place.Unknown => .None,
+        Place.Critical => .Some(path_effect_at(Kind.WriteOutside, path, cwd, ctx)),
+        Place.Outside => .Some(path_effect_at(Kind.WriteOutside, path, cwd, ctx)),
+    }
+}
+
+fn is_guard_dir(path: str, cwd: Option<str>, ctx: Context) -> bool {
+    if resolve_path(path, cwd, ctx.home) is .Some(p) {
+        return p.ends_with("/.claude")
+            || p.ends_with("/.codex")
+            || p.ends_with("/.gemini/config")
+            || p.ends_with("/.config/diffguard")
+            || p.ends_with("/.config/bloodguard")
+    }
+    false
+}
+
+fn is_guard_file(path: str, cwd: Option<str>, ctx: Context) -> bool {
+    let full = resolve_path(path, cwd, ctx.home) ?? path.clone()
+    full.ends_with(".claude/settings.json")
+        || full.ends_with(".claude/settings.local.json")
+        || full.ends_with(".codex/hooks.json")
+        || full.ends_with(".codex/config.toml")
+        || full.ends_with(".agents/hooks.json")
+        || full.ends_with(".gemini/config/hooks.json")
+        || full.ends_with("diffguard/rules.toml")
+        || full.ends_with("diffguard/decisions.jsonl")
+        || full.ends_with(".diffguard.toml")
+        || full.ends_with("bloodguard/rules.toml")
+        || full.ends_with("bloodguard/decisions.jsonl")
+        || full.ends_with(".bloodguard.toml")
+}
+
+pub fn is_system_file(path: str) -> bool {
+    path == "/etc/passwd"
+        || path == "/etc/shadow"
+        || path == "/etc/group"
+        || path == "/etc/gshadow"
+        || path == "/etc/sudoers"
+        || path == "/etc/fstab"
+        || path == "/etc/crontab"
+        || path == "/etc/ssh/sshd_config"
+        || path == "/etc/pam.conf"
+        || path == "/etc/nsswitch.conf"
+        || path.starts_with("/etc/sudoers.d/")
+        || path.starts_with("/etc/pam.d/")
+        || path.starts_with("/boot/")
+}
+
+pub fn is_authorized_keys(path: str) -> bool {
+    let name = if rsplit_once_slash(path) is .Some((_, n)) { n } else { path.clone() }
+    (name == "authorized_keys" || name == "authorized_keys2") && path.contains("/.ssh/")
+}
+
+pub fn runs_later(path: str, ctx: Context) -> bool {
+    let dir = ""
+    let name = path.clone()
+    if rsplit_once_slash(path) is .Some((d, n)) {
+        dir = d
+        name = n
+    }
+    if name == ".gitconfig"
+        || path.ends_with("/.git/config")
+        || path.ends_with("/.config/git/config")
+    {
+        return true
+    }
+    let is_startup = name == ".bashrc"
+        || name == ".bash_profile"
+        || name == ".bash_login"
+        || name == ".profile"
+        || name == ".zshrc"
+        || name == ".zshenv"
+        || name == ".zprofile"
+        || name == ".zlogin"
+        || name == "config.fish"
+    if is_startup && dir == ctx.home {
+        return true
+    }
+    path.contains("/etc/systemd/system/")
+        || path.contains("/lib/systemd/system/")
+        || path.contains("/usr/lib/systemd/system/")
+        || path.contains("/.config/systemd/user/")
+        || path.contains("/Library/LaunchAgents/")
+        || path.contains("/Library/LaunchDaemons/")
+        || path.contains("/.config/autostart/")
+        || path.contains("/etc/cron.d/")
+        || path.contains("/etc/cron.daily/")
+        || path.contains("/etc/cron.hourly/")
+        || path.contains("/etc/cron.weekly/")
+        || path.contains("/etc/cron.monthly/")
+        || path.contains("/var/spool/cron/")
+        || path.contains("/.config/fish/")
+        || path.contains("/.git/hooks/")
+}
+
+pub fn is_secret(path: str) -> bool {
+    let name = if rsplit_once_slash(path) is .Some((_, n)) { n } else { path.clone() }
+    if name.ends_with(".example")
+        || name.ends_with(".sample")
+        || name.ends_with(".template")
+        || name.ends_with(".pub")
+        || name.ends_with(".dist")
+    {
+        return false
+    }
+    name == ".env"
+        || name.starts_with(".env.")
+        || name == ".netrc"
+        || name == ".pgpass"
+        || name == "id_rsa"
+        || name == "id_ed25519"
+        || name == "id_ecdsa"
+        || path.ends_with(".aws/credentials")
+        || path.ends_with(".kube/config")
+        || path.ends_with(".config/gh/hosts.yml")
+}
+
+fn path_effect_at(kind: Kind, path: str, cwd: Option<str>, ctx: Context) -> Effect {
+    let target: Option<str> = .None
+    if resolve_path(path, cwd, ctx.home) is .Some(p) {
+        if !contains_hole(p) && !contains_downloaded(p) {
+            target = .Some(move p)
+        }
+    }
+    effect_at(kind, show_path(path), move target)
+}
+
+/// A path safe to print: unknown parts shown as `…`, control chars as space, max 80 chars.
+pub fn show_path(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let chars_count: u64 = 0
+    let i: u64 = 0
+    let n = path.len()
+    while i < n {
+        let dec = std.text.decode_char(path, i)
+        let cp: u32 = dec.c
+        let next_i = i + dec.len
+        if cp == 1u32 { // DOWNLOADED
+            i = next_i
+            continue
+        }
+        if chars_count == 79 {
+            // Check if there are more non-DOWNLOADED characters remaining
+            let j = i
+            let rem: u64 = 0
+            while j < n {
+                let d2 = std.text.decode_char(path, j)
+                let cp2: u32 = d2.c
+                if cp2 != 1u32 {
+                    rem = rem + 1
+                    if rem > 1 {
+                        break
+                    }
+                }
+                j = j + d2.len
+            }
+            if rem > 1 {
+                out.push_str("…")
+                break
+            }
+        }
+        if cp == 0u32 { // HOLE
+            out.push_str("…")
+        } else if cp < 32u32 || cp == 127u32 {
+            out.push_byte(32u8)
+        } else {
+            out.push_str(path[i..next_i])
+        }
+        chars_count = chars_count + 1
+        i = next_i
+    }
+    try { out.to_str()? } catch { _ => "" }
+}

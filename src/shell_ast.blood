@@ -1,0 +1,1560 @@
+namespace bloodguard
+
+pub const PARSER_MAX_DEPTH: u64 = 150
+pub const PARSER_MAX_STEPS: u64 = 100000
+pub const MAX_CODE_BYTES: u64 = 1048576
+pub const MAX_WORD_BYTES: u64 = 65536
+
+pub struct Assign {
+    pub name: str,
+    pub value: Option<WordNode>,
+    pub appended: bool,
+    pub is_array: bool,
+    pub array_items: Vec<WordNode>,
+}
+
+pub enum Redir {
+    File { is_input: bool, is_append: bool, dest: WordNode },
+    HereDoc { quoted: bool, body: str },
+    HereString { word: WordNode },
+}
+
+pub enum WordPart {
+    Lit { text: str },
+    RawLit { text: str },
+    DoubleQuoted { parts: Vec<WordPart> },
+    Var { name: str },
+    Expansion { raw: str, name: Option<str>, inner: Vec<Stmt> },
+    CmdSubst { raw: str, body: Vec<Stmt> },
+    ProcSubst { raw: str, body: Vec<Stmt> },
+    BraceExpansion,
+    Hole,
+}
+
+pub struct WordNode {
+    pub parts: Vec<WordPart>,
+    pub single_unquoted_var: bool,
+    pub raw: str,
+}
+
+pub enum Stmt {
+    Command {
+        assigns: Vec<Assign>,
+        words: Vec<WordNode>,
+        redirects: Vec<Redir>,
+    },
+    Pipeline {
+        stages: Vec<Stmt>,
+    },
+    List {
+        items: Vec<Stmt>,
+    },
+    Subshell {
+        body: Vec<Stmt>,
+    },
+    BraceGroup {
+        body: Vec<Stmt>,
+    },
+    If {
+        parts: Vec<Stmt>,
+    },
+    For {
+        var: str,
+        words: Vec<WordNode>,
+        body: Vec<Stmt>,
+    },
+    While {
+        cond: Vec<Stmt>,
+        body: Vec<Stmt>,
+    },
+    Case {
+        word: WordNode,
+        arms: Vec<Stmt>,
+    },
+    FunctionDef {
+        name: str,
+        body: Vec<Stmt>,
+        raw: str,
+    },
+    AssignOnly {
+        assigns: Vec<Assign>,
+    },
+    Unset {
+        names: Vec<str>,
+    },
+    Redirected {
+        body: Vec<Stmt>,
+        redirects: Vec<Redir>,
+    },
+}
+
+pub struct ParseResult {
+    pub stmts: Vec<Stmt>,
+    pub has_error: bool,
+}
+
+struct PendingHereDoc {
+    marker: str,
+    strip_tabs: bool,
+    quoted: bool,
+    body: str,
+}
+
+struct ShellParser {
+    src: str,
+    pos: u64,
+    len: u64,
+    depth: u64,
+    steps: u64,
+    has_error: bool,
+    pending_heredocs: Vec<PendingHereDoc>,
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_meta(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        || b == 59u8
+        || b == 38u8
+        || b == 124u8
+        || b == 40u8
+        || b == 41u8
+        || b == 60u8
+        || b == 62u8
+}
+
+fn ShellParser.peek(p: ShellParser) -> u8 {
+    if p.pos < p.len { p.src.byte(p.pos) } else { 0u8 }
+}
+
+fn ShellParser.peek_at(p: ShellParser, offset: u64) -> u8 {
+    if p.pos + offset < p.len { p.src.byte(p.pos + offset) } else { 0u8 }
+}
+
+fn ShellParser.at_end(p: ShellParser) -> bool {
+    p.pos >= p.len
+}
+
+fn ShellParser.step(mut p: ShellParser) -> bool {
+    p.steps = p.steps + 1
+    if p.steps > PARSER_MAX_STEPS {
+        p.has_error = true
+        return false
+    }
+    true
+}
+
+fn ShellParser.skip_hspace(mut p: ShellParser) {
+    while p.pos < p.len {
+        let b = p.src.byte(p.pos)
+        if is_ws(b) {
+            p.pos = p.pos + 1
+        } else if b == 92u8 && p.pos + 1 < p.len && p.src.byte(p.pos + 1) == 10u8 {
+            // Line continuation \<newline>
+            p.pos = p.pos + 2
+        } else {
+            break
+        }
+    }
+}
+
+fn ShellParser.skip_comment(mut p: ShellParser) {
+    if p.pos < p.len && p.src.byte(p.pos) == 35u8 {
+        while p.pos < p.len && p.src.byte(p.pos) != 10u8 {
+            p.pos = p.pos + 1
+        }
+    }
+}
+
+fn ShellParser.consume_newline_and_heredocs(mut p: ShellParser) {
+    if p.pos < p.len && p.src.byte(p.pos) == 10u8 {
+        p.pos = p.pos + 1
+        if !p.pending_heredocs.is_empty() {
+            let count = p.pending_heredocs.len()
+            let i: u64 = 0
+            while i < count {
+                let m = p.pending_heredocs[i].marker.clone()
+                let st = p.pending_heredocs[i].strip_tabs
+                let body = p.read_heredoc_body(m, st)
+                p.pending_heredocs[i].body = move body
+                i = i + 1
+            }
+        }
+    }
+}
+
+fn ShellParser.read_heredoc_body(mut p: ShellParser, marker: str, strip_tabs: bool) -> str {
+    let start = p.pos
+    while p.pos < p.len {
+        let line_start = p.pos
+        while p.pos < p.len && p.src.byte(p.pos) != 10u8 {
+            p.pos = p.pos + 1
+        }
+        let line_end = p.pos
+        let line = p.src[line_start..line_end]
+        // Strip trailing \r if present
+        if line.len() > 0 && line.byte(line.len() - 1) == 13u8 {
+            line = line[0..(line.len() - 1)]
+        }
+        let cmp = line
+        if strip_tabs {
+            let t: u64 = 0
+            while t < cmp.len() && cmp.byte(t) == 9u8 {
+                t = t + 1
+            }
+            cmp = cmp[t..cmp.len()]
+        }
+        if cmp == marker {
+            if p.pos < p.len && p.src.byte(p.pos) == 10u8 {
+                p.pos = p.pos + 1
+            }
+            return p.src[start..line_start].clone()
+        }
+        if p.pos < p.len && p.src.byte(p.pos) == 10u8 {
+            p.pos = p.pos + 1
+        }
+    }
+    p.src[start..p.len].clone()
+}
+
+fn ShellParser.skip_separators(mut p: ShellParser) {
+    while p.pos < p.len {
+        p.skip_hspace()
+        p.skip_comment()
+        if p.pos < p.len && p.src.byte(p.pos) == 10u8 {
+            p.consume_newline_and_heredocs()
+        } else {
+            break
+        }
+    }
+}
+
+fn ShellParser.peek_keyword(p: ShellParser) -> str {
+    let i = p.pos
+    while i < p.len && !is_meta(p.src.byte(i)) {
+        i = i + 1
+    }
+    p.src[p.pos..i]
+}
+
+fn is_stop_keyword(kw: str, stop: str) -> bool {
+    if stop.is_empty() {
+        return false
+    }
+    if stop == "fi" {
+        return kw == "then" || kw == "elif" || kw == "else" || kw == "fi"
+    }
+    if stop == "done" {
+        return kw == "do" || kw == "done"
+    }
+    if stop == "esac" {
+        return kw == "esac"
+    }
+    kw == stop
+}
+
+pub fn parse_shell(code: str) -> ParseResult {
+    let p = ShellParser {
+        src: code.clone(),
+        pos: 0,
+        len: code.len(),
+        depth: 0,
+        steps: 0,
+        has_error: false,
+        pending_heredocs: [],
+    }
+    let stmts = p.parse_stmts("")
+    ParseResult { stmts: move stmts, has_error: p.has_error }
+}
+
+fn ShellParser.parse_stmts(mut p: ShellParser, stop: str) -> Vec<Stmt> {
+    let out: Vec<Stmt> = []
+    if p.depth >= PARSER_MAX_DEPTH {
+        p.has_error = true
+        return out
+    }
+    p.depth = p.depth + 1
+    while !p.at_end() && p.step() {
+        p.skip_separators()
+        if p.at_end() {
+            break
+        }
+        let b = p.peek()
+        if b == 41u8 && (stop == ")" || stop == "esac") {
+            break
+        }
+        if b == 125u8 && stop == "}" {
+            break
+        }
+        if b == 59u8 && p.peek_at(1) == 59u8 && stop == "esac" {
+            break
+        }
+        if b == 59u8 || b == 38u8 {
+            p.pos = p.pos + 1
+            continue
+        }
+        let kw = p.peek_keyword()
+        if is_stop_keyword(kw, stop) {
+            break
+        }
+        let before = p.pos
+        if p.parse_list(stop) is .Some(stmt) {
+            out.push(move stmt)
+        }
+        if p.pos == before {
+            // Ensure forward progress on unexpected token
+            p.has_error = true
+            p.pos = p.pos + 1
+        }
+    }
+    p.depth = p.depth - 1
+    out
+}
+
+fn ShellParser.parse_list(mut p: ShellParser, stop: str) -> Option<Stmt> {
+    let items: Vec<Stmt> = []
+    let hd_start = p.pending_heredocs.len()
+    let .Some(first) = p.parse_pipeline(stop) else {
+        return .None
+    }
+    items.push(move first)
+
+    while p.step() {
+        p.skip_hspace()
+        p.skip_comment()
+        if p.at_end() {
+            break
+        }
+        let b = p.peek()
+        let b1 = p.peek_at(1)
+        if (b == 38u8 && b1 == 38u8) || (b == 124u8 && b1 == 124u8) {
+            p.pos = p.pos + 2
+            p.skip_separators()
+            if p.parse_pipeline(stop) is .Some(next) {
+                items.push(move next)
+            }
+        } else if b == 59u8 {
+            if b1 == 59u8 && stop == "esac" {
+                break
+            }
+            p.pos = p.pos + 1
+            break
+        } else if b == 38u8 {
+            p.pos = p.pos + 1
+            break
+        } else if b == 10u8 {
+            p.consume_newline_and_heredocs()
+            break
+        } else {
+            break
+        }
+    }
+
+    // Attach any heredoc bodies read at newline to the statements in this list
+    if p.pending_heredocs.len() > hd_start {
+        let hds: Vec<PendingHereDoc> = []
+        while p.pending_heredocs.len() > hd_start {
+            let hd = try { p.pending_heredocs.pop()? } catch { _ => PendingHereDoc { marker: "", strip_tabs: false, quoted: false, body: "" } }
+            hds.push(move hd)
+        }
+        // Reverse hds to restore order
+        let rev: Vec<PendingHereDoc> = []
+        let k = hds.len()
+        while k > 0 {
+            k = k - 1
+            rev.push(PendingHereDoc {
+                marker: hds[k].marker.clone(),
+                strip_tabs: hds[k].strip_tabs,
+                quoted: hds[k].quoted,
+                body: hds[k].body.clone(),
+            })
+        }
+        let idx: u64 = 0
+        let i: u64 = 0
+        while i < items.len() {
+            let cur = try { std.Vec.replace(mut items, i, Stmt.List { items: [] })? } catch { _ => Stmt.List { items: [] } }
+            let updated = fill_heredocs_stmt(move cur, rev, mut idx)
+            let _ = try { std.Vec.replace(mut items, i, move updated)? } catch { _ => Stmt.List { items: [] } }
+            i = i + 1
+        }
+    }
+
+    if items.len() == 1 {
+        let single = try { items.pop()? } catch { _ => Stmt.List { items: [] } }
+        .Some(move single)
+    } else {
+        .Some(Stmt.List { items: move items })
+    }
+}
+
+fn fill_heredocs_redirs(mut redirs: Vec<Redir>, hds: Vec<PendingHereDoc>, mut idx: u64) {
+    let i: u64 = 0
+    while i < redirs.len() {
+        match redirs[i] {
+            Redir.HereDoc { quoted, body: _ } => {
+                if idx < hds.len() {
+                    redirs[i] = Redir.HereDoc {
+                        quoted: quoted,
+                        body: hds[idx].body.clone(),
+                    }
+                    idx = idx + 1
+                }
+            }
+            _ => {}
+        }
+        i = i + 1
+    }
+}
+
+fn fill_heredocs_stmt(move stmt: Stmt, hds: Vec<PendingHereDoc>, mut idx: u64) -> Stmt {
+    if idx >= hds.len() {
+        return stmt
+    }
+    match move stmt {
+        Stmt.Command { assigns, words, redirects } => {
+            let r = redirects
+            fill_heredocs_redirs(mut r, hds, mut idx)
+            Stmt.Command { assigns: move assigns, words: move words, redirects: move r }
+        }
+        Stmt.Pipeline { stages } => {
+            let s = stages
+            let i: u64 = 0
+            while i < s.len() {
+                let cur = try { std.Vec.replace(mut s, i, Stmt.List { items: [] })? } catch { _ => Stmt.List { items: [] } }
+                let updated = fill_heredocs_stmt(move cur, hds, mut idx)
+                let _ = try { std.Vec.replace(mut s, i, move updated)? } catch { _ => Stmt.List { items: [] } }
+                i = i + 1
+            }
+            Stmt.Pipeline { stages: move s }
+        }
+        Stmt.Redirected { body, redirects } => {
+            let b = body
+            let i: u64 = 0
+            while i < b.len() {
+                let cur = try { std.Vec.replace(mut b, i, Stmt.List { items: [] })? } catch { _ => Stmt.List { items: [] } }
+                let updated = fill_heredocs_stmt(move cur, hds, mut idx)
+                let _ = try { std.Vec.replace(mut b, i, move updated)? } catch { _ => Stmt.List { items: [] } }
+                i = i + 1
+            }
+            let r = redirects
+            fill_heredocs_redirs(mut r, hds, mut idx)
+            Stmt.Redirected { body: move b, redirects: move r }
+        }
+        other => other,
+    }
+}
+
+fn ShellParser.parse_pipeline(mut p: ShellParser, stop: str) -> Option<Stmt> {
+    p.skip_hspace()
+    if p.peek() == 33u8 && (p.pos + 1 >= p.len || is_ws(p.peek_at(1))) {
+        p.pos = p.pos + 1
+        p.skip_hspace()
+    }
+    let stages: Vec<Stmt> = []
+    let .Some(first) = p.parse_command(stop) else {
+        return .None
+    }
+    stages.push(move first)
+
+    while !p.at_end() && p.step() {
+        p.skip_hspace()
+        let b = p.peek()
+        let b1 = p.peek_at(1)
+        if b == 124u8 && b1 != 124u8 {
+            p.pos = p.pos + (if b1 == 38u8 { 2u64 } else { 1u64 })
+            p.skip_separators()
+            if p.parse_command(stop) is .Some(next) {
+                stages.push(move next)
+            } else {
+                p.has_error = true
+                break
+            }
+        } else {
+            break
+        }
+    }
+
+    if stages.len() == 1 {
+        let single = try { stages.pop()? } catch { _ => Stmt.Pipeline { stages: [] } }
+        .Some(move single)
+    } else {
+        .Some(Stmt.Pipeline { stages: move stages })
+    }
+}
+
+fn ShellParser.parse_command(mut p: ShellParser, stop: str) -> Option<Stmt> {
+    p.skip_hspace()
+    if p.at_end() {
+        return .None
+    }
+    let b = p.peek()
+    if b == 40u8 {
+        if p.peek_at(1) == 40u8 {
+            return p.parse_arithmetic()
+        }
+        return p.parse_subshell()
+    }
+    if b == 123u8 && (p.pos + 1 >= p.len || is_ws(p.peek_at(1)) || p.peek_at(1) == 10u8) {
+        return p.parse_brace_group()
+    }
+    let kw = p.peek_keyword()
+    if is_stop_keyword(kw, stop) {
+        return .None
+    }
+    if kw == "if" {
+        return p.parse_if()
+    }
+    if kw == "for" {
+        return p.parse_for()
+    }
+    if kw == "while" || kw == "until" {
+        return p.parse_while()
+    }
+    if kw == "case" {
+        return p.parse_case()
+    }
+    if kw == "function" {
+        return p.parse_function_kw()
+    }
+    if kw == "[[" {
+        return p.parse_double_bracket()
+    }
+    // Check for `name() { ... }` function definition
+    if p.is_func_def_ahead() {
+        return p.parse_function_parens()
+    }
+    p.parse_simple_command()
+}
+
+fn ShellParser.is_func_def_ahead(p: ShellParser) -> bool {
+    let i = p.pos
+    if i >= p.len || !is_ident_start(p.src.byte(i)) {
+        return false
+    }
+    while i < p.len && (is_ident_char(p.src.byte(i)) || p.src.byte(i) == 45u8) {
+        i = i + 1
+    }
+    while i < p.len && is_ws(p.src.byte(i)) {
+        i = i + 1
+    }
+    i + 1 < p.len && p.src.byte(i) == 40u8 && p.src.byte(i + 1) == 41u8
+}
+
+fn ShellParser.parse_function_parens(mut p: ShellParser) -> Option<Stmt> {
+    let start = p.pos
+    let name_start = p.pos
+    while p.pos < p.len && (is_ident_char(p.src.byte(p.pos)) || p.src.byte(p.pos) == 45u8) {
+        p.pos = p.pos + 1
+    }
+    let name = p.src[name_start..p.pos].clone()
+    p.skip_hspace()
+    if p.peek() == 40u8 && p.peek_at(1) == 41u8 {
+        p.pos = p.pos + 2
+    }
+    p.skip_separators()
+    let body: Vec<Stmt> = []
+    if p.parse_command("") is .Some(b) {
+        body.push(move b)
+    }
+    let raw = p.src[start..p.pos].clone()
+    .Some(Stmt.FunctionDef { name: move name, body: move body, raw: move raw })
+}
+
+fn ShellParser.parse_function_kw(mut p: ShellParser) -> Option<Stmt> {
+    let start = p.pos
+    p.pos = p.pos + 8
+    p.skip_hspace()
+    let name_start = p.pos
+    while p.pos < p.len && !is_meta(p.src.byte(p.pos)) {
+        p.pos = p.pos + 1
+    }
+    let name = p.src[name_start..p.pos].clone()
+    p.skip_hspace()
+    if p.peek() == 40u8 && p.peek_at(1) == 41u8 {
+        p.pos = p.pos + 2
+    }
+    p.skip_separators()
+    let body: Vec<Stmt> = []
+    if p.parse_command("") is .Some(b) {
+        body.push(move b)
+    }
+    let raw = p.src[start..p.pos].clone()
+    .Some(Stmt.FunctionDef { name: move name, body: move body, raw: move raw })
+}
+
+fn ShellParser.parse_arithmetic(mut p: ShellParser) -> Option<Stmt> {
+    p.pos = p.pos + 2
+    let depth: u64 = 1
+    while p.pos < p.len && depth > 0 {
+        if p.peek() == 40u8 && p.peek_at(1) == 40u8 {
+            depth = depth + 1
+            p.pos = p.pos + 2
+        } else if p.peek() == 41u8 && p.peek_at(1) == 41u8 {
+            depth = depth - 1
+            p.pos = p.pos + 2
+        } else {
+            p.pos = p.pos + 1
+        }
+    }
+    if depth > 0 {
+        p.has_error = true
+    }
+    .Some(Stmt.List { items: [] })
+}
+
+fn ShellParser.parse_double_bracket(mut p: ShellParser) -> Option<Stmt> {
+    p.pos = p.pos + 2
+    let words: Vec<WordNode> = []
+    while !p.at_end() && p.step() {
+        p.skip_hspace()
+        if p.peek() == 93u8 && p.peek_at(1) == 93u8 {
+            p.pos = p.pos + 2
+            break
+        }
+        if p.peek() == 10u8 {
+            p.pos = p.pos + 1
+            continue
+        }
+        // Skip operators inside [[ ... ]]
+        let b = p.peek()
+        if b == 38u8 || b == 124u8 || b == 40u8 || b == 41u8 || b == 60u8 || b == 62u8 || b == 33u8 {
+            p.pos = p.pos + 1
+            continue
+        }
+        if p.parse_word() is .Some(w) {
+            words.push(move w)
+        } else {
+            p.pos = p.pos + 1
+        }
+    }
+    let dummy: Vec<WordNode> = []
+    dummy.push(WordNode { parts: [], single_unquoted_var: false, raw: "[[" })
+    for w in move words {
+        dummy.push(move w)
+    }
+    .Some(Stmt.Command { assigns: [], words: move dummy, redirects: [] })
+}
+
+fn ShellParser.parse_trailing_redirs(mut p: ShellParser, move inner: Stmt) -> Stmt {
+    let redirs: Vec<Redir> = []
+    while !p.at_end() && p.step() {
+        p.skip_hspace()
+        if p.is_redir_ahead() {
+            if p.parse_redir() is .Some(r) {
+                redirs.push(move r)
+            }
+        } else {
+            break
+        }
+    }
+    if redirs.is_empty() {
+        inner
+    } else {
+        let body: Vec<Stmt> = []
+        body.push(move inner)
+        Stmt.Redirected { body: move body, redirects: move redirs }
+    }
+}
+
+fn ShellParser.parse_subshell(mut p: ShellParser) -> Option<Stmt> {
+    p.pos = p.pos + 1
+    let body = p.parse_stmts(")")
+    p.skip_separators()
+    if p.peek() == 41u8 {
+        p.pos = p.pos + 1
+    } else {
+        p.has_error = true
+    }
+    .Some(p.parse_trailing_redirs(move Stmt.Subshell { body: move body }))
+}
+
+fn ShellParser.parse_brace_group(mut p: ShellParser) -> Option<Stmt> {
+    p.pos = p.pos + 1
+    let body = p.parse_stmts("}")
+    p.skip_separators()
+    if p.peek() == 125u8 {
+        p.pos = p.pos + 1
+    } else {
+        p.has_error = true
+    }
+    .Some(p.parse_trailing_redirs(move Stmt.BraceGroup { body: move body }))
+}
+
+fn ShellParser.parse_if(mut p: ShellParser) -> Option<Stmt> {
+    p.pos = p.pos + 2
+    let parts: Vec<Stmt> = []
+    while p.step() {
+        let chunk = p.parse_stmts("fi")
+        for s in move chunk {
+            parts.push(move s)
+        }
+        p.skip_separators()
+        let kw = p.peek_keyword()
+        if kw == "then" || kw == "elif" || kw == "else" {
+            p.pos = p.pos + kw.len()
+        } else if kw == "fi" {
+            p.pos = p.pos + 2
+            break
+        } else {
+            p.has_error = true
+            break
+        }
+    }
+    .Some(p.parse_trailing_redirs(move Stmt.If { parts: move parts }))
+}
+
+fn ShellParser.parse_for(mut p: ShellParser) -> Option<Stmt> {
+    p.pos = p.pos + 3
+    p.skip_hspace()
+    let var_name = ""
+    let words: Vec<WordNode> = []
+    if p.peek() == 40u8 && p.peek_at(1) == 40u8 {
+        // C-style for ((...))
+        let _ = p.parse_arithmetic()
+    } else {
+        let vstart = p.pos
+        while p.pos < p.len && !is_meta(p.src.byte(p.pos)) {
+            p.pos = p.pos + 1
+        }
+        var_name = p.src[vstart..p.pos].clone()
+        p.skip_separators()
+        if p.peek_keyword() == "in" {
+            p.pos = p.pos + 2
+            while !p.at_end() && p.step() {
+                p.skip_hspace()
+                let b = p.peek()
+                if b == 59u8 || b == 10u8 {
+                    if b == 59u8 { p.pos = p.pos + 1 } else { p.consume_newline_and_heredocs() }
+                    break
+                }
+                if p.peek_keyword() == "do" {
+                    break
+                }
+                if p.parse_word() is .Some(w) {
+                    words.push(move w)
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    p.skip_separators()
+    if p.peek() == 59u8 {
+        p.pos = p.pos + 1
+        p.skip_separators()
+    }
+    if p.peek_keyword() == "do" {
+        p.pos = p.pos + 2
+    }
+    let body = p.parse_stmts("done")
+    p.skip_separators()
+    if p.peek_keyword() == "done" {
+        p.pos = p.pos + 4
+    } else {
+        p.has_error = true
+    }
+    .Some(p.parse_trailing_redirs(move Stmt.For { var: move var_name, words: move words, body: move body }))
+}
+
+fn ShellParser.parse_while(mut p: ShellParser) -> Option<Stmt> {
+    let kw = p.peek_keyword()
+    p.pos = p.pos + kw.len()
+    let cond = p.parse_stmts("done")
+    p.skip_separators()
+    if p.peek_keyword() == "do" {
+        p.pos = p.pos + 2
+    }
+    let body = p.parse_stmts("done")
+    p.skip_separators()
+    if p.peek_keyword() == "done" {
+        p.pos = p.pos + 4
+    } else {
+        p.has_error = true
+    }
+    .Some(p.parse_trailing_redirs(move Stmt.While { cond: move cond, body: move body }))
+}
+
+fn ShellParser.parse_case(mut p: ShellParser) -> Option<Stmt> {
+    p.pos = p.pos + 4
+    p.skip_hspace()
+    let word = p.parse_word() ?? WordNode { parts: [], single_unquoted_var: false, raw: "" }
+    p.skip_separators()
+    if p.peek_keyword() == "in" {
+        p.pos = p.pos + 2
+    }
+    let arms: Vec<Stmt> = []
+    while !p.at_end() && p.step() {
+        p.skip_separators()
+        if p.peek_keyword() == "esac" {
+            p.pos = p.pos + 4
+            break
+        }
+
+        if p.peek() == 40u8 {
+            p.pos = p.pos + 1
+        }
+        while !p.at_end() && p.peek() != 41u8 {
+            if p.peek() == 92u8 && p.pos + 1 < p.len {
+                p.pos = p.pos + 2
+            } else if p.peek() == 39u8 {
+                let _ = p.parse_single_quote()
+            } else if p.peek() == 34u8 {
+                let _ = p.parse_double_quote()
+            } else {
+                p.pos = p.pos + 1
+            }
+        }
+        if p.peek() == 41u8 {
+            p.pos = p.pos + 1
+        } else {
+            p.has_error = true
+            break
+        }
+        let body = p.parse_stmts("esac")
+        for s in move body {
+            arms.push(move s)
+        }
+        p.skip_separators()
+        if p.peek() == 59u8 && p.peek_at(1) == 59u8 {
+            p.pos = p.pos + 2
+        }
+    }
+    .Some(p.parse_trailing_redirs(move Stmt.Case { word: move word, arms: move arms }))
+}
+
+fn ShellParser.is_redir_ahead(p: ShellParser) -> bool {
+    let i = p.pos
+    // Optional fd digits
+    while i < p.len && is_digit(p.src.byte(i)) {
+        i = i + 1
+    }
+    if i >= p.len {
+        return false
+    }
+    let b = p.src.byte(i)
+    if b == 60u8 || b == 62u8 {
+        // Process substitution <( or >( is NOT a redir (only when no fd digits)
+        if i == p.pos && i + 1 < p.len && p.src.byte(i + 1) == 40u8 {
+            return false
+        }
+        return true
+    }
+    if i == p.pos && b == 38u8 && i + 1 < p.len && p.src.byte(i + 1) == 62u8 {
+        return true
+    }
+    false
+}
+
+fn ShellParser.parse_redir(mut p: ShellParser) -> Option<Redir> {
+    // Skip optional fd digits
+    while p.pos < p.len && is_digit(p.src.byte(p.pos)) {
+        p.pos = p.pos + 1
+    }
+    let b = p.peek()
+    let b1 = p.peek_at(1)
+    let b2 = p.peek_at(2)
+    if b == 60u8 && b1 == 60u8 && b2 == 60u8 {
+        p.pos = p.pos + 3
+        p.skip_hspace()
+        let w = p.parse_word() ?? WordNode { parts: [], single_unquoted_var: false, raw: "" }
+        return .Some(Redir.HereString { word: move w })
+    }
+    if b == 60u8 && b1 == 60u8 {
+        let strip_tabs = b2 == 45u8
+        p.pos = p.pos + (if strip_tabs { 3u64 } else { 2u64 })
+        p.skip_hspace()
+        let (marker, quoted) = p.parse_heredoc_marker()
+        if marker.is_empty() {
+            p.has_error = true
+            return .None
+        }
+        p.pending_heredocs.push(PendingHereDoc {
+            marker: move marker,
+            strip_tabs: strip_tabs,
+            quoted: quoted,
+            body: "",
+        })
+        return .Some(Redir.HereDoc { quoted: quoted, body: "" })
+    }
+    let is_input = b == 60u8
+    let is_append = false
+    if b == 38u8 && b1 == 62u8 {
+        is_input = false
+        if b2 == 62u8 {
+            is_append = true
+            p.pos = p.pos + 3
+        } else {
+            p.pos = p.pos + 2
+        }
+    } else if (b == 62u8 && b1 == 62u8) {
+        is_append = true
+        p.pos = p.pos + 2
+    } else if (b == 62u8 && b1 == 38u8) || (b == 60u8 && b1 == 38u8) || (b == 62u8 && b1 == 124u8) || (b == 60u8 && b1 == 62u8) {
+        p.pos = p.pos + 2
+    } else {
+        p.pos = p.pos + 1
+    }
+    p.skip_hspace()
+    let dest = p.parse_word() ?? WordNode { parts: [], single_unquoted_var: false, raw: "" }
+    .Some(Redir.File { is_input: is_input, is_append: is_append, dest: move dest })
+}
+
+fn ShellParser.parse_heredoc_marker(mut p: ShellParser) -> (str, bool) {
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    while p.pos < p.len {
+        let b = p.src.byte(p.pos)
+        if is_meta(b) || b == 96u8 {
+            break
+        }
+        if b == 39u8 {
+            quoted = true
+            p.pos = p.pos + 1
+            while p.pos < p.len && p.src.byte(p.pos) != 39u8 {
+                out.push_byte(p.src.byte(p.pos))
+                p.pos = p.pos + 1
+            }
+            if p.pos < p.len { p.pos = p.pos + 1 } else { p.has_error = true }
+        } else if b == 34u8 {
+            quoted = true
+            p.pos = p.pos + 1
+            while p.pos < p.len && p.src.byte(p.pos) != 34u8 {
+                if p.src.byte(p.pos) == 92u8 && p.pos + 1 < p.len {
+                    p.pos = p.pos + 1
+                }
+                out.push_byte(p.src.byte(p.pos))
+                p.pos = p.pos + 1
+            }
+            if p.pos < p.len { p.pos = p.pos + 1 } else { p.has_error = true }
+        } else if b == 92u8 {
+            quoted = true
+            p.pos = p.pos + 1
+            if p.pos < p.len {
+                out.push_byte(p.src.byte(p.pos))
+                p.pos = p.pos + 1
+            }
+        } else {
+            out.push_byte(b)
+            p.pos = p.pos + 1
+        }
+    }
+    let marker = try { out.to_str()? } catch { _ => "" }
+    (move marker, quoted)
+}
+
+fn ShellParser.try_parse_assignment(mut p: ShellParser) -> Option<Assign> {
+    let i = p.pos
+    if i >= p.len || !is_ident_start(p.src.byte(i)) {
+        return .None
+    }
+    while i < p.len && is_ident_char(p.src.byte(i)) {
+        i = i + 1
+    }
+    let name_end = i
+    let appended = false
+    if i < p.len && p.src.byte(i) == 43u8 {
+        appended = true
+        i = i + 1
+    }
+    if i >= p.len || p.src.byte(i) != 61u8 {
+        return .None
+    }
+    let name = p.src[p.pos..name_end].clone()
+    p.pos = i + 1
+    // Check for array assignment VAR=(...)
+    if p.pos < p.len && p.src.byte(p.pos) == 40u8 {
+        p.pos = p.pos + 1
+        let items: Vec<WordNode> = []
+        while !p.at_end() && p.step() {
+            p.skip_hspace()
+            if p.peek() == 10u8 {
+                p.pos = p.pos + 1
+                continue
+            }
+            if p.peek() == 41u8 {
+                p.pos = p.pos + 1
+                break
+            }
+            if p.parse_word() is .Some(w) {
+                items.push(move w)
+            } else {
+                p.has_error = true
+                break
+            }
+        }
+        return .Some(Assign {
+            name: move name,
+            value: .None,
+            appended: appended,
+            is_array: true,
+            array_items: move items,
+        })
+    }
+    if p.at_end() || is_meta(p.peek()) {
+        return .Some(Assign {
+            name: move name,
+            value: .None,
+            appended: appended,
+            is_array: false,
+            array_items: [],
+        })
+    }
+    let val = p.parse_word()
+    .Some(Assign {
+        name: move name,
+        value: move val,
+        appended: appended,
+        is_array: false,
+        array_items: [],
+    })
+}
+
+fn ShellParser.parse_simple_command(mut p: ShellParser) -> Option<Stmt> {
+    let assigns: Vec<Assign> = []
+    let words: Vec<WordNode> = []
+    let redirects: Vec<Redir> = []
+
+    while !p.at_end() && p.step() {
+        p.skip_hspace()
+        if p.at_end() {
+            break
+        }
+        let b = p.peek()
+        if b == 10u8 || b == 59u8 || b == 124u8 || b == 41u8 || b == 35u8 {
+            break
+        }
+        if b == 38u8 && p.peek_at(1) != 62u8 {
+            break
+        }
+        if p.is_redir_ahead() {
+            if p.parse_redir() is .Some(r) {
+                redirects.push(move r)
+            }
+            continue
+        }
+        if words.is_empty() {
+            if p.try_parse_assignment() is .Some(a) {
+                assigns.push(move a)
+                continue
+            }
+        }
+        if p.parse_word() is .Some(w) {
+            words.push(move w)
+        } else {
+            break
+        }
+    }
+
+    if assigns.is_empty() && words.is_empty() && redirects.is_empty() {
+        return .None
+    }
+    if words.is_empty() && redirects.is_empty() {
+        return .Some(Stmt.AssignOnly { assigns: move assigns })
+    }
+    if words.len() >= 1 && words[0].raw == "unset" && assigns.is_empty() && redirects.is_empty() {
+        let names: Vec<str> = []
+        let i: u64 = 1
+        while i < words.len() {
+            if !words[i].raw.starts_with("-") {
+                names.push(words[i].raw.clone())
+            }
+            i = i + 1
+        }
+        return .Some(Stmt.Unset { names: move names })
+    }
+    .Some(Stmt.Command { assigns: move assigns, words: move words, redirects: move redirects })
+}
+
+fn ShellParser.parse_word(mut p: ShellParser) -> Option<WordNode> {
+    let start = p.pos
+    let parts: Vec<WordPart> = []
+    let has_quotes = false
+    let lit = std.bytes.Bytes.new()
+
+    while p.pos < p.len && p.step() {
+        let b = p.src.byte(p.pos)
+        // Check for process substitution <( or >(
+        if (b == 60u8 || b == 62u8) && p.pos + 1 < p.len && p.src.byte(p.pos + 1) == 40u8 {
+            if !lit.is_empty() {
+                let s = try { lit.to_str()? } catch { _ => "" }
+                parts.push(WordPart.Lit { text: move s })
+                lit = std.bytes.Bytes.new()
+            }
+            parts.push(p.parse_proc_subst())
+            continue
+        }
+        if is_meta(b) {
+            break
+        }
+        if b == 92u8 {
+            p.pos = p.pos + 1
+            if p.pos < p.len {
+                let next = p.src.byte(p.pos)
+                p.pos = p.pos + 1
+                if next != 10u8 {
+                    lit.push_byte(next)
+                }
+            }
+        } else if b == 39u8 {
+            has_quotes = true
+            if !lit.is_empty() {
+                let s = try { lit.to_str()? } catch { _ => "" }
+                parts.push(WordPart.Lit { text: move s })
+                lit = std.bytes.Bytes.new()
+            }
+            parts.push(p.parse_single_quote())
+        } else if b == 34u8 {
+            has_quotes = true
+            if !lit.is_empty() {
+                let s = try { lit.to_str()? } catch { _ => "" }
+                parts.push(WordPart.Lit { text: move s })
+                lit = std.bytes.Bytes.new()
+            }
+            parts.push(p.parse_double_quote())
+        } else if b == 96u8 {
+            if !lit.is_empty() {
+                let s = try { lit.to_str()? } catch { _ => "" }
+                parts.push(WordPart.Lit { text: move s })
+                lit = std.bytes.Bytes.new()
+            }
+            parts.push(p.parse_backtick())
+        } else if b == 36u8 {
+            let b1 = p.peek_at(1)
+            if b1 == 39u8 {
+                has_quotes = true
+                if !lit.is_empty() {
+                    let s = try { lit.to_str()? } catch { _ => "" }
+                    parts.push(WordPart.Lit { text: move s })
+                    lit = std.bytes.Bytes.new()
+                }
+                parts.push(p.parse_ansi_c_string())
+            } else if b1 == 40u8 { // $( or $((
+                if !lit.is_empty() {
+                    let s = try { lit.to_str()? } catch { _ => "" }
+                    parts.push(WordPart.Lit { text: move s })
+                    lit = std.bytes.Bytes.new()
+                }
+                if p.peek_at(2) == 40u8 {
+                    parts.push(p.parse_arith_subst())
+                } else {
+                    parts.push(p.parse_cmd_subst())
+                }
+            } else if b1 == 123u8 { // ${...}
+                if !lit.is_empty() {
+                    let s = try { lit.to_str()? } catch { _ => "" }
+                    parts.push(WordPart.Lit { text: move s })
+                    lit = std.bytes.Bytes.new()
+                }
+                parts.push(p.parse_braced_expansion())
+            } else if is_ident_start(b1) || is_digit(b1) || b1 == 64u8 || b1 == 42u8 || b1 == 63u8 || b1 == 36u8 || b1 == 35u8 || b1 == 33u8 || b1 == 45u8 {
+                if !lit.is_empty() {
+                    let s = try { lit.to_str()? } catch { _ => "" }
+                    parts.push(WordPart.Lit { text: move s })
+                    lit = std.bytes.Bytes.new()
+                }
+                parts.push(p.parse_simple_var())
+            } else {
+                lit.push_byte(b)
+                p.pos = p.pos + 1
+            }
+        } else {
+            lit.push_byte(b)
+            p.pos = p.pos + 1
+        }
+    }
+
+    if !lit.is_empty() {
+        let s = try { lit.to_str()? } catch { _ => "" }
+        parts.push(WordPart.Lit { text: move s })
+    }
+
+    if p.pos == start {
+        return .None
+    }
+
+    let raw = p.src[start..p.pos].clone()
+    // Unquoted brace expansion `{a,b}` becomes a HOLE
+    if !has_quotes && raw.contains("{") && raw.contains(",") && !raw.contains(r#"${"#) {
+        let bparts: Vec<WordPart> = []
+        bparts.push(WordPart.BraceExpansion)
+        return .Some(WordNode { parts: move bparts, single_unquoted_var: false, raw: move raw })
+    }
+
+    let single_var = false
+    if parts.len() == 1 {
+        match parts[0] {
+            WordPart.Var { name: _ } => { single_var = true }
+            WordPart.Expansion { raw: _, name: _, inner: _ } => { single_var = true }
+            _ => {}
+        }
+    }
+
+    .Some(WordNode { parts: move parts, single_unquoted_var: single_var, raw: move raw })
+}
+
+fn ShellParser.parse_single_quote(mut p: ShellParser) -> WordPart {
+    p.pos = p.pos + 1
+    let start = p.pos
+    while p.pos < p.len && p.src.byte(p.pos) != 39u8 {
+        p.pos = p.pos + 1
+    }
+    let text = p.src[start..p.pos].clone()
+    if p.pos < p.len {
+        p.pos = p.pos + 1
+    } else {
+        p.has_error = true
+    }
+    WordPart.RawLit { text: move text }
+}
+
+fn ShellParser.parse_ansi_c_string(mut p: ShellParser) -> WordPart {
+    p.pos = p.pos + 2 // ansi-c
+    let start = p.pos
+    let has_escape = false
+    while p.pos < p.len && p.src.byte(p.pos) != 39u8 {
+        if p.src.byte(p.pos) == 92u8 {
+            has_escape = true
+            p.pos = p.pos + 2
+        } else {
+            p.pos = p.pos + 1
+        }
+    }
+    let end = if p.pos <= p.len { p.pos } else { p.len }
+    let text = p.src[start..end].clone()
+    if p.pos < p.len {
+        p.pos = p.pos + 1
+    } else {
+        p.has_error = true
+    }
+    if has_escape {
+        WordPart.Hole
+    } else {
+        WordPart.RawLit { text: move text }
+    }
+}
+
+fn ShellParser.parse_double_quote(mut p: ShellParser) -> WordPart {
+    p.pos = p.pos + 1
+    let parts: Vec<WordPart> = []
+    let lit = std.bytes.Bytes.new()
+    let closed = false
+
+    while p.pos < p.len && p.step() {
+        let b = p.src.byte(p.pos)
+        if b == 34u8 {
+            p.pos = p.pos + 1
+            closed = true
+            break
+        }
+        if b == 92u8 {
+            let next = p.peek_at(1)
+            if next == 34u8 || next == 92u8 || next == 36u8 || next == 96u8 {
+                lit.push_byte(next)
+                p.pos = p.pos + 2
+            } else if next == 10u8 {
+                p.pos = p.pos + 2
+            } else {
+                lit.push_byte(b)
+                p.pos = p.pos + 1
+            }
+        } else if b == 96u8 {
+            if !lit.is_empty() {
+                let s = try { lit.to_str()? } catch { _ => "" }
+                parts.push(WordPart.Lit { text: move s })
+                lit = std.bytes.Bytes.new()
+            }
+            parts.push(p.parse_backtick())
+        } else if b == 36u8 {
+            let b1 = p.peek_at(1)
+            if b1 == 40u8 {
+                if !lit.is_empty() {
+                    let s = try { lit.to_str()? } catch { _ => "" }
+                    parts.push(WordPart.Lit { text: move s })
+                    lit = std.bytes.Bytes.new()
+                }
+                if p.peek_at(2) == 40u8 {
+                    parts.push(p.parse_arith_subst())
+                } else {
+                    parts.push(p.parse_cmd_subst())
+                }
+            } else if b1 == 123u8 {
+                if !lit.is_empty() {
+                    let s = try { lit.to_str()? } catch { _ => "" }
+                    parts.push(WordPart.Lit { text: move s })
+                    lit = std.bytes.Bytes.new()
+                }
+                parts.push(p.parse_braced_expansion())
+            } else if is_ident_start(b1) || is_digit(b1) || b1 == 64u8 || b1 == 42u8 || b1 == 63u8 || b1 == 36u8 || b1 == 35u8 || b1 == 33u8 || b1 == 45u8 {
+                if !lit.is_empty() {
+                    let s = try { lit.to_str()? } catch { _ => "" }
+                    parts.push(WordPart.Lit { text: move s })
+                    lit = std.bytes.Bytes.new()
+                }
+                parts.push(p.parse_simple_var())
+            } else {
+                lit.push_byte(b)
+                p.pos = p.pos + 1
+            }
+        } else {
+            lit.push_byte(b)
+            p.pos = p.pos + 1
+        }
+    }
+
+    if !closed {
+        p.has_error = true
+    }
+    if !lit.is_empty() {
+        let s = try { lit.to_str()? } catch { _ => "" }
+        parts.push(WordPart.Lit { text: move s })
+    }
+    WordPart.DoubleQuoted { parts: move parts }
+}
+
+fn ShellParser.parse_simple_var(mut p: ShellParser) -> WordPart {
+    p.pos = p.pos + 1
+    let start = p.pos
+    let b = p.peek()
+    if is_ident_start(b) {
+        while p.pos < p.len && is_ident_char(p.src.byte(p.pos)) {
+            p.pos = p.pos + 1
+        }
+    } else if p.pos < p.len {
+        p.pos = p.pos + 1
+    }
+    WordPart.Var { name: p.src[start..p.pos].clone() }
+}
+
+fn ShellParser.parse_braced_expansion(mut p: ShellParser) -> WordPart {
+    let start = p.pos
+    p.pos = p.pos + 2
+    let depth: u64 = 1
+    let inner_stmts: Vec<Stmt> = []
+    while p.pos < p.len && depth > 0 && p.step() {
+        let b = p.src.byte(p.pos)
+        if b == 92u8 && p.pos + 1 < p.len {
+            p.pos = p.pos + 2
+        } else if b == 39u8 {
+            let _ = p.parse_single_quote()
+        } else if b == 36u8 && p.peek_at(1) == 40u8 && p.peek_at(2) != 40u8 {
+            let cs = p.parse_cmd_subst()
+            match cs {
+                WordPart.CmdSubst { raw: _, body } => {
+                    for s in move body {
+                        inner_stmts.push(move s)
+                    }
+                }
+                _ => {}
+            }
+        } else if b == 123u8 {
+            depth = depth + 1
+            p.pos = p.pos + 1
+        } else if b == 125u8 {
+            depth = depth - 1
+            p.pos = p.pos + 1
+        } else {
+            p.pos = p.pos + 1
+        }
+    }
+    if depth > 0 {
+        p.has_error = true
+    }
+    let raw = p.src[start..p.pos].clone()
+    let inner_text = if raw.len() >= 3 && raw.ends_with("}") {
+        raw[2..(raw.len() - 1)]
+    } else {
+        ""
+    }
+    let simple_name: Option<str> = .None
+    if !inner_text.is_empty() && is_ident_start(inner_text.byte(0)) {
+        let ok = true
+        let i: u64 = 1
+        while i < inner_text.len() {
+            if !is_ident_char(inner_text.byte(i)) {
+                ok = false
+                break
+            }
+            i = i + 1
+        }
+        if ok {
+            simple_name = .Some(inner_text.clone())
+        }
+    }
+    WordPart.Expansion { raw: move raw, name: move simple_name, inner: move inner_stmts }
+}
+
+fn ShellParser.parse_cmd_subst(mut p: ShellParser) -> WordPart {
+    let start = p.pos
+    p.pos = p.pos + 2
+    let body = p.parse_stmts(")")
+    p.skip_separators()
+    if p.peek() == 41u8 {
+        p.pos = p.pos + 1
+    } else {
+        p.has_error = true
+    }
+    let raw = p.src[start..p.pos].clone()
+    WordPart.CmdSubst { raw: move raw, body: move body }
+}
+
+fn ShellParser.parse_proc_subst(mut p: ShellParser) -> WordPart {
+    let start = p.pos
+    p.pos = p.pos + 2
+    let body = p.parse_stmts(")")
+    p.skip_separators()
+    if p.peek() == 41u8 {
+        p.pos = p.pos + 1
+    } else {
+        p.has_error = true
+    }
+    let raw = p.src[start..p.pos].clone()
+    WordPart.ProcSubst { raw: move raw, body: move body }
+}
+
+fn ShellParser.parse_arith_subst(mut p: ShellParser) -> WordPart {
+    p.pos = p.pos + 3
+    let depth: u64 = 1
+    while p.pos < p.len && depth > 0 {
+        if p.peek() == 40u8 && p.peek_at(1) == 40u8 {
+            depth = depth + 1
+            p.pos = p.pos + 2
+        } else if p.peek() == 41u8 && p.peek_at(1) == 41u8 {
+            depth = depth - 1
+            p.pos = p.pos + 2
+        } else {
+            p.pos = p.pos + 1
+        }
+    }
+    if depth > 0 {
+        p.has_error = true
+    }
+    WordPart.Hole
+}
+
+fn ShellParser.parse_backtick(mut p: ShellParser) -> WordPart {
+    let start = p.pos
+    p.pos = p.pos + 1
+    let buf = std.bytes.Bytes.new()
+    let closed = false
+    while p.pos < p.len {
+        let b = p.src.byte(p.pos)
+        if b == 96u8 {
+            p.pos = p.pos + 1
+            closed = true
+            break
+        }
+        if b == 92u8 && p.pos + 1 < p.len {
+            let next = p.src.byte(p.pos + 1)
+            if next == 36u8 || next == 96u8 || next == 92u8 {
+                buf.push_byte(next)
+                p.pos = p.pos + 2
+                continue
+            }
+        }
+        buf.push_byte(b)
+        p.pos = p.pos + 1
+    }
+    if !closed {
+        p.has_error = true
+    }
+    let inner_src = try { buf.to_str()? } catch { _ => "" }
+    let sub = parse_shell(inner_src)
+    if sub.has_error {
+        p.has_error = true
+    }
+    let raw = p.src[start..p.pos].clone().clone()
+    WordPart.CmdSubst { raw: move raw, body: move sub.stmts }
+}
+
+/// Arguments of one simple shell command when every word is literal.
+/// Used by privacy scan.
+pub fn literal_command(command: str) -> Option<Vec<str>> {
+    let src = command.trim()
+    if src.is_empty() || src.len() > MAX_WORD_BYTES {
+        return .None
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        while i < n && (src.byte(i) == 32u8 || src.byte(i) == 9u8) {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        let b = src.byte(i)
+        if b == 39u8 {
+            i = i + 1
+            let start = i
+            while i < n && src.byte(i) != 39u8 {
+                if src.byte(i) < 32u8 || src.byte(i) == 127u8 {
+                    return .None
+                }
+                i = i + 1
+            }
+            if i >= n {
+                return .None
+            }
+            let word = src[start..i].clone()
+            i = i + 1
+            if i < n && src.byte(i) != 32u8 && src.byte(i) != 9u8 {
+                return .None
+            }
+            out.push(move word)
+        } else if b == 34u8 {
+            i = i + 1
+            let start = i
+            while i < n && src.byte(i) != 34u8 {
+                let c = src.byte(i)
+                if c == 36u8 || c == 96u8 || c == 92u8 || c < 32u8 || c == 127u8 {
+                    return .None
+                }
+                i = i + 1
+            }
+            if i >= n {
+                return .None
+            }
+            let word = src[start..i].clone()
+            i = i + 1
+            if i < n && src.byte(i) != 32u8 && src.byte(i) != 9u8 {
+                return .None
+            }
+            out.push(move word)
+        } else {
+            let start = i
+            while i < n && src.byte(i) != 32u8 && src.byte(i) != 9u8 {
+                let c = src.byte(i)
+                let safe = (c >= 48u8 && c <= 57u8)
+                    || (c >= 65u8 && c <= 90u8)
+                    || (c >= 97u8 && c <= 122u8)
+                    || c == 46u8 || c == 95u8 || c == 45u8 || c == 47u8 || c == 58u8
+                    || c == 64u8 || c == 43u8 || c == 61u8 || c == 44u8 || c == 37u8
+                if !safe {
+                    return .None
+                }
+                i = i + 1
+            }
+            out.push(src[start..i].clone())
+        }
+    }
+    if out.is_empty() {
+        .None
+    } else {
+        .Some(move out)
+    }
+}

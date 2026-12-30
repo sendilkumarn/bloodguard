@@ -1,0 +1,941 @@
+namespace bloodguard
+
+const MAX_DEPTH: u64 = 150
+const MAX_NESTED_SHELLS: u64 = 6
+const MAX_STEPS: u64 = 100000
+
+pub struct FunctionInfo {
+    pub assigns: Vec<str>,
+    pub moves: bool,
+}
+
+pub struct Scope {
+    pub cwd: Option<str>,
+    pub vars: Map<str, str>,
+    pub functions: Map<str, FunctionInfo>,
+}
+
+pub struct Stdin {
+    pub text: Option<str>,
+    pub piped: bool,
+    pub downloaded: bool,
+}
+
+pub fn stdin_default() -> Stdin {
+    Stdin { text: .None, piped: false, downloaded: false }
+}
+
+pub struct Shell {
+    pub ctx: Context,
+    pub scope: Scope,
+    pub effects: Vec<Finding>,
+    pub signals: Vec<Signal>,
+    pub written: Map<str, str>,
+    pub worktrees: Vec<str>,
+    pub steps: u64,
+    pub manifest_bytes: u64,
+    pub nested: u64,
+    pub depth: u64,
+}
+
+fn clone_context(ctx: Context) -> Context {
+    let wts: Vec<str> = []
+    for w in ctx.worktrees {
+        wts.push(w.clone())
+    }
+    let sc: Map<str, str> = Map.new()
+    ctx.scripts.for_each(|k, v| {
+        sc.insert(k.clone(), v.clone())
+    })
+    Context {
+        cwd: ctx.cwd.clone(),
+        project: ctx.project.clone(),
+        home: ctx.home.clone(),
+        worktrees: move wts,
+        scripts: move sc,
+    }
+}
+
+pub fn Shell.clone_scope(sh: Shell) -> Scope {
+    let vars: Map<str, str> = Map.new()
+    sh.scope.vars.for_each(|k, v| {
+        vars.insert(k.clone(), v.clone())
+    })
+    let fns: Map<str, FunctionInfo> = Map.new()
+    sh.scope.functions.for_each(|k, v| {
+        let a: Vec<str> = []
+        for s in v.assigns {
+            a.push(s.clone())
+        }
+        fns.insert(k.clone(), FunctionInfo { assigns: move a, moves: v.moves })
+    })
+    let cwd: Option<str> = if sh.scope.cwd is .Some(c) { .Some(c.clone()) } else { .None }
+    Scope { cwd: move cwd, vars: move vars, functions: move fns }
+}
+
+fn shell_new(ctx: Context) -> Shell {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("HOME", ctx.home.clone())
+    vars.insert("PWD", ctx.cwd.clone())
+    vars.insert("TMPDIR", "/tmp/tmpdir")
+    let cwd = ctx.cwd.clone()
+    Shell {
+        ctx: clone_context(ctx),
+        scope: Scope { cwd: .Some(move cwd), vars: move vars, functions: Map.new() },
+        effects: [],
+        signals: [],
+        written: Map.new(),
+        worktrees: [],
+        steps: 0,
+        manifest_bytes: 0,
+        nested: 0,
+        depth: 0,
+    }
+}
+
+pub fn Shell.add(mut sh: Shell, kind: Kind, detail: str) {
+    sh.effects.push(finding_from(effect_new(kind, show_path(detail))))
+}
+
+pub fn Shell.signal(mut sh: Shell, kind: SignalKind, detail: str) {
+    sh.signals.push(Signal { kind: kind, detail: show_path(detail) })
+}
+
+pub fn Shell.delete(mut sh: Shell, path: str, recursive: bool) {
+    if delete_effect(path, recursive, sh.scope.cwd, sh.ctx) is .Some(eff) {
+        sh.effects.push(finding_from(move eff))
+    }
+}
+
+pub fn Shell.permissions(mut sh: Shell, path: str, loosens: bool) {
+    if permissions_effect(path, loosens, sh.scope.cwd, sh.ctx) is .Some(eff) {
+        sh.effects.push(finding_from(move eff))
+    }
+}
+
+pub fn Shell.write(mut sh: Shell, path: str) {
+    if write_effect(path, sh.scope.cwd, sh.ctx) is .Some(eff) {
+        sh.effects.push(finding_from(move eff))
+    }
+}
+
+pub fn Shell.call_function(mut sh: Shell, name: str) -> bool {
+    if sh.scope.functions.get_view(name) is .Some(f) {
+        let assigns: Vec<str> = []
+        for v in f.assigns {
+            assigns.push(v.clone())
+        }
+        let moves = f.moves
+        for v in assigns {
+            let _ = sh.scope.vars.remove(v)
+        }
+        if moves {
+            sh.scope.cwd = .None
+        }
+        return true
+    }
+    false
+}
+
+pub fn Shell.forget(mut sh: Shell, var: str) {
+    let _ = sh.scope.vars.remove(var)
+}
+
+pub fn Shell.resolve(sh: Shell, path: str) -> Option<str> {
+    if resolve_path(path, sh.scope.cwd, sh.ctx.home) is .Some(p) {
+        if !contains_hole(p) {
+            return .Some(move p)
+        }
+    }
+    .None
+}
+
+pub fn Shell.record_write(mut sh: Shell, path: str, content: str) {
+    if sh.resolve(path) is .Some(full) {
+        sh.written.insert(move full, content.clone())
+    }
+}
+
+pub fn Shell.script(sh: Shell, path: str) -> Option<str> needs { ScriptReader } {
+    let .Some(full) = sh.resolve(path) else {
+        return .None
+    }
+    if sh.written.get_view(full) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    if sh.ctx.scripts.get_view(full) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    ScriptReader.read_script(full)
+}
+
+pub fn Shell.in_container(mut sh: Shell, words: Vec<str>, stdin: Stdin) needs { ScriptReader } {
+    sh.add(Kind.UnseenCode, "commands in a container")
+    if sh.nested >= MAX_NESTED_SHELLS {
+        sh.add(Kind.Opaque, "too many nested containers")
+        return
+    }
+    let inner_ctx = context_new("/", "/", "/")
+    let inner = shell_new(inner_ctx)
+    inner.steps = sh.steps
+    inner.nested = sh.nested + 1
+    inner.depth = sh.depth
+    inner.manifest_bytes = sh.manifest_bytes
+    prog_run(mut inner, words, stdin)
+    sh.steps = inner.steps
+    sh.manifest_bytes = inner.manifest_bytes
+    for f in move inner.effects {
+        let k = f.effect.kind
+        if k == Kind.DatabaseDestroy || k == Kind.InfraDestroy || k == Kind.RemoteCode {
+            sh.effects.push(move f)
+        }
+    }
+}
+
+pub fn Shell.inspect_npm_script(mut sh: Shell, event: str) needs { ScriptReader } {
+    if contains_hole(event) || sh.nested >= MAX_NESTED_SHELLS || sh.manifest_bytes >= MAX_CODE_BYTES {
+        return
+    }
+    let .Some(text) = sh.script("package.json") else {
+        return
+    }
+    sh.manifest_bytes = sh.manifest_bytes + text.len()
+    if sh.manifest_bytes > MAX_CODE_BYTES {
+        sh.add(Kind.Opaque, "package scripts too large to inspect")
+        return
+    }
+    let pkg = try { std.json.Value.parse(text)? } catch { _ => return }
+    let .Some(scripts) = pkg.get_view("scripts") else {
+        return
+    }
+    let ev_val = scripts.get_view(event)
+    let is_ev_str = if ev_val is .Some(v) { v.is_str() } else { false }
+    let implicit_start = event == "start" && !is_ev_str && sh.script("server.js").is_some()
+    if !is_ev_str && !implicit_start {
+        return
+    }
+    let names: Vec<str> = ["pre$event", event.clone(), "post$event"]
+    for sname in names {
+        let body_opt: Option<str> = .None
+        if scripts.get_view(sname) is .Some(sv) {
+            if sv.as_str() is .Some(s) {
+                body_opt = .Some(move s)
+            }
+        }
+        if body_opt.is_none() && implicit_start && sname == event {
+            body_opt = .Some("node server.js")
+        }
+        if body_opt is .Some(body) {
+            let before = sh.effects.len()
+            sh.run_nested(body)
+            let label = "npm script ${show_path(sname)}"
+            let i = before
+            while i < sh.effects.len() {
+                sh.effects[i].annotate(label)
+                i = i + 1
+            }
+        }
+    }
+}
+
+pub fn Shell.run_script(mut sh: Shell, path: str) needs { ScriptReader } {
+    sh.add(Kind.UnseenCode, path)
+    let .Some(code) = sh.script(path) else {
+        return
+    }
+    let name = if rsplit_once_slash(path) is .Some((_, n)) { n } else { path.clone() }
+    let first_line = ""
+    let nl = try { code.find("\n")? } catch { _ => code.len() }
+    first_line = code[0..nl].clone()
+    let other_lang = first_line.starts_with("#!") && !first_line.contains("sh")
+    let before = sh.effects.len()
+
+    let saved_effects = std.mem.take(mut sh.effects)
+    let saved_signals = std.mem.take(mut sh.signals)
+    let saved_scope = sh.clone_scope()
+    if other_lang {
+        prog_inspect_code(mut sh, name, code)
+    } else {
+        sh.run_nested(code)
+    }
+    let inner = std.mem.replace(mut sh.effects, move saved_effects)
+    for f in move inner {
+        let k = f.effect.kind
+        if k != Kind.Opaque && k != Kind.DeleteUnclear && k != Kind.UnseenCode {
+            sh.effects.push(move f)
+        }
+    }
+    sh.signals = move saved_signals
+    sh.scope = move saved_scope
+
+    let shown = show_path(name)
+    let i = before
+    while i < sh.effects.len() {
+        sh.effects[i].annotate(shown)
+        i = i + 1
+    }
+}
+
+pub fn Shell.change_dir(mut sh: Shell, to: str) {
+    if contains_hole(to) || to == "-" {
+        sh.scope.cwd = .None
+    } else {
+        sh.scope.cwd = resolve_path(to, sh.scope.cwd, sh.ctx.home)
+    }
+}
+
+pub fn Shell.run_nested(mut sh: Shell, code: str) needs { ScriptReader } {
+    let saved = sh.clone_scope()
+    sh.run_here(code)
+    sh.scope = move saved
+}
+
+pub fn Shell.run_here(mut sh: Shell, code: str) needs { ScriptReader } {
+    if starts_with_downloaded(code) {
+        sh.add(Kind.RemoteCode, "downloaded code run directly")
+        return
+    }
+    if contains_hole(code) {
+        sh.add(Kind.Opaque, "shell code built at run time")
+    }
+    if sh.nested >= MAX_NESTED_SHELLS {
+        sh.add(Kind.Opaque, "too many nested shells")
+        return
+    }
+    let cleaned = code.replace(downloaded_str(), "").replace(hole_str(), r#"${__DIFFGUARD_UNKNOWN}"#)
+    sh.nested = sh.nested + 1
+    sh.run_code(cleaned)
+    sh.nested = sh.nested - 1
+}
+
+fn Shell.run_code(mut sh: Shell, code: str) needs { ScriptReader } {
+    if code.len() > MAX_CODE_BYTES {
+        sh.add(Kind.Opaque, "command is too large to check")
+        return
+    }
+    let parsed = parse_shell(code)
+    if parsed.has_error {
+        sh.add(Kind.Opaque, "shell syntax we could not fully read")
+    }
+    let st = stdin_default()
+    for stmt in parsed.stmts {
+        sh.visit_stmt(stmt, st)
+    }
+}
+
+fn Shell.visit_stmt(mut sh: Shell, stmt: Stmt, stdin: Stdin) needs { ScriptReader } {
+    if sh.depth >= MAX_DEPTH {
+        sh.add(Kind.Opaque, "command is nested too deeply")
+        return
+    }
+    sh.steps = sh.steps + 1
+    if sh.steps > MAX_STEPS {
+        if sh.steps == MAX_STEPS + 1 {
+            sh.add(Kind.Opaque, "command is too complex to check")
+        }
+        return
+    }
+    sh.depth = sh.depth + 1
+    sh.visit_stmt_inner(stmt, stdin)
+    sh.depth = sh.depth - 1
+}
+
+fn Shell.visit_stmt_inner(mut sh: Shell, stmt: Stmt, stdin: Stdin) needs { ScriptReader } {
+    match stmt {
+        Stmt.Command { assigns, words, redirects } => {
+            sh.eval_command(assigns, words, redirects, stdin)
+        }
+        Stmt.Pipeline { stages } => {
+            let input = Stdin {
+                text: if stdin.text is .Some(t) { .Some(t.clone()) } else { .None },
+                piped: stdin.piped,
+                downloaded: stdin.downloaded,
+            }
+            for stage in stages {
+                let saved = sh.clone_scope()
+                sh.visit_stmt(stage, input)
+                let printed = sh.eval_printed(stage)
+                let dl = input.downloaded || stmt_downloads(stage)
+                input = Stdin { text: move printed, piped: true, downloaded: dl }
+                sh.scope = move saved
+            }
+        }
+        Stmt.List { items } => {
+            for item in items {
+                sh.visit_stmt(item, stdin)
+            }
+        }
+        Stmt.Subshell { body } => {
+            let saved = sh.clone_scope()
+            for s in body {
+                sh.visit_stmt(s, stdin)
+            }
+            sh.scope = move saved
+        }
+        Stmt.BraceGroup { body } => {
+            for s in body {
+                sh.visit_stmt(s, stdin)
+            }
+        }
+        Stmt.If { parts } => {
+            let before = sh.clone_scope()
+            for s in parts {
+                sh.visit_stmt(s, stdin)
+            }
+            sh.merge_maybe(before)
+        }
+        Stmt.For { var, words, body } => {
+            for w in words {
+                let _ = sh.eval_word(w)
+            }
+            sh.forget_assigned_stmts(body)
+            if !var.is_empty() {
+                sh.forget(var)
+            }
+            let before = sh.clone_scope()
+            for s in body {
+                sh.visit_stmt(s, stdin)
+            }
+            sh.merge_maybe(before)
+        }
+        Stmt.While { cond, body } => {
+            sh.forget_assigned_stmts(cond)
+            sh.forget_assigned_stmts(body)
+            let before = sh.clone_scope()
+            for s in cond {
+                sh.visit_stmt(s, stdin)
+            }
+            for s in body {
+                sh.visit_stmt(s, stdin)
+            }
+            sh.merge_maybe(before)
+        }
+        Stmt.Case { word, arms } => {
+            let _ = sh.eval_word(word)
+            let before = sh.clone_scope()
+            for s in arms {
+                sh.visit_stmt(s, stdin)
+            }
+            sh.merge_maybe(before)
+        }
+        Stmt.FunctionDef { name, body, raw } => {
+            let saved = sh.clone_scope()
+            sh.scope.cwd = .None
+            sh.forget_assigned_stmts(body)
+            for s in body {
+                sh.visit_stmt(s, stdin)
+            }
+            sh.scope = move saved
+            let assigned = collect_assigned_stmts(body)
+            let moves = raw.contains("cd") || raw.contains("pushd") || raw.contains("popd") || raw.contains("eval")
+            sh.scope.functions.insert(name.clone(), FunctionInfo { assigns: move assigned, moves: moves })
+        }
+        Stmt.AssignOnly { assigns } => {
+            for a in assigns {
+                sh.eval_assign(a)
+            }
+        }
+        Stmt.Unset { names } => {
+            for n in names {
+                sh.forget(n)
+            }
+        }
+        Stmt.Redirected { body, redirects } => {
+            let input = Stdin {
+                text: if stdin.text is .Some(t) { .Some(t.clone()) } else { .None },
+                piped: stdin.piped,
+                downloaded: stdin.downloaded,
+            }
+            let _ = sh.apply_redirs(redirects, mut input)
+            for s in body {
+                sh.visit_stmt(s, input)
+            }
+        }
+    }
+}
+
+fn Shell.merge_maybe(mut sh: Shell, before: Scope) {
+    let keep: Map<str, str> = Map.new()
+    sh.scope.vars.for_each(|k, v| {
+        if before.vars.get_view(k) is .Some(bv) {
+            if bv == v {
+                keep.insert(k.clone(), v.clone())
+            }
+        }
+    })
+    sh.scope.vars = move keep
+    let same_cwd = match (sh.scope.cwd, before.cwd) {
+        (.Some(a), .Some(b)) => a == b,
+        (.None, .None) => true,
+        _ => false,
+    }
+    if !same_cwd {
+        sh.scope.cwd = .None
+    }
+}
+
+fn Shell.forget_assigned_stmts(mut sh: Shell, stmts: Vec<Stmt>) {
+    for n in collect_assigned_stmts(stmts) {
+        sh.forget(n)
+    }
+}
+
+fn collect_assigned_stmts(stmts: Vec<Stmt>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in stmts {
+        collect_assigned_stmt(s, mut out)
+    }
+    out
+}
+
+fn collect_assigned_stmt(stmt: Stmt, mut out: Vec<str>) {
+    match stmt {
+        Stmt.AssignOnly { assigns } => {
+            for a in assigns { out.push(a.name.clone()) }
+        }
+        Stmt.Command { assigns, words: _, redirects: _ } => {
+            for a in assigns { out.push(a.name.clone()) }
+        }
+        Stmt.List { items } => {
+            for s in items { collect_assigned_stmt(s, mut out) }
+        }
+        Stmt.Pipeline { stages } => {
+            for s in stages { collect_assigned_stmt(s, mut out) }
+        }
+        Stmt.Subshell { body } => {
+            for s in body { collect_assigned_stmt(s, mut out) }
+        }
+        Stmt.BraceGroup { body } => {
+            for s in body { collect_assigned_stmt(s, mut out) }
+        }
+        Stmt.If { parts } => {
+            for s in parts { collect_assigned_stmt(s, mut out) }
+        }
+        Stmt.For { var, words: _, body } => {
+            if !var.is_empty() { out.push(var.clone()) }
+            for s in body { collect_assigned_stmt(s, mut out) }
+        }
+        Stmt.While { cond, body } => {
+            for s in cond { collect_assigned_stmt(s, mut out) }
+            for s in body { collect_assigned_stmt(s, mut out) }
+        }
+        Stmt.Case { word: _, arms } => {
+            for s in arms { collect_assigned_stmt(s, mut out) }
+        }
+        Stmt.Redirected { body, redirects: _ } => {
+            for s in body { collect_assigned_stmt(s, mut out) }
+        }
+        _ => {}
+    }
+}
+
+fn Shell.eval_assign(mut sh: Shell, a: Assign) needs { ScriptReader } {
+    if a.is_array {
+        for item in a.array_items {
+            let _ = sh.eval_word(item)
+        }
+        sh.scope.vars.insert(a.name.clone(), hole_str())
+        return
+    }
+    let val = ""
+    if a.value is .Some(w) {
+        val = sh.eval_word(w)
+    }
+    if a.appended {
+        val = hole_str()
+    }
+    sh.scope.vars.insert(a.name.clone(), move val)
+}
+
+fn Shell.apply_redirs(mut sh: Shell, redirs: Vec<Redir>, mut input: Stdin) -> Vec<str> needs { ScriptReader } {
+    let replaced: Vec<str> = []
+    for r in redirs {
+        match r {
+            Redir.HereDoc { quoted, body } => {
+                input.piped = true
+                if quoted {
+                    input.text = .Some(body.clone())
+                } else {
+                    input.text = .Some(sh.expand_heredoc_body(body))
+                }
+            }
+            Redir.HereString { word } => {
+                let w = sh.eval_word(word)
+                input = Stdin { text: .Some(move w), piped: true, downloaded: false }
+            }
+            Redir.File { is_input, is_append, dest } => {
+                let path = sh.eval_word(dest)
+                if is_input {
+                    if is_secret(path) {
+                        sh.add(Kind.ReadSecret, path)
+                    }
+                    input = Stdin { text: .None, piped: true, downloaded: false }
+                } else {
+                    let is_fd = !path.is_empty()
+                    let i: u64 = 0
+                    while i < path.len() {
+                        let b = path.byte(i)
+                        if !((b >= 48u8 && b <= 57u8) || b == 45u8) {
+                            is_fd = false
+                            break
+                        }
+                        i = i + 1
+                    }
+                    if !is_fd {
+                        sh.write(path)
+                        if !is_append {
+                            replaced.push(move path)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    replaced
+}
+
+fn Shell.expand_heredoc_body(mut sh: Shell, body: str) -> str needs { ScriptReader } {
+    // Expand simple $VAR and ${VAR} and $(...) inside an unquoted heredoc body
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = body.len()
+    while i < n {
+        let b = body.byte(i)
+        if b == 92u8 && i + 1 < n {
+            let next = body.byte(i + 1)
+            if next == 36u8 || next == 96u8 || next == 92u8 {
+                out.push_byte(next)
+                i = i + 2
+                continue
+            }
+        }
+        if b == 36u8 && i + 1 < n {
+            let b1 = body.byte(i + 1)
+            if b1 == 40u8 { // $(...)
+                let sub = parse_shell(body[i..n].clone())
+                for s in sub.stmts {
+                    sh.visit_stmt(s, stdin_default())
+                }
+                out.push_str(hole_str())
+                return try { out.to_str()? } catch { _ => "" }
+            }
+            if b1 == 123u8 { // ${VAR}
+                let j = i + 2
+                while j < n && body.byte(j) != 125u8 {
+                    j = j + 1
+                }
+                let name = body[(i + 2)..j]
+                let val = if sh.scope.vars.get_view(name) is .Some(v) { v.to_owned() } else { hole_str() }
+                out.push_str(val)
+                i = if j < n { j + 1 } else { n }
+                continue
+            }
+            if (b1 >= 65u8 && b1 <= 90u8) || (b1 >= 97u8 && b1 <= 122u8) || b1 == 95u8 {
+                let j = i + 1
+                while j < n {
+                    let c = body.byte(j)
+                    if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 {
+                        j = j + 1
+                    } else {
+                        break
+                    }
+                }
+                let name = body[(i + 1)..j]
+                let val = if sh.scope.vars.get_view(name) is .Some(v) { v.to_owned() } else { hole_str() }
+                out.push_str(val)
+                i = j
+                continue
+            }
+        }
+        out.push_byte(b)
+        i = i + 1
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+fn Shell.eval_command(mut sh: Shell, assigns: Vec<Assign>, word_nodes: Vec<WordNode>, redirects: Vec<Redir>, stdin: Stdin) needs { ScriptReader } {
+    for a in assigns {
+        if a.value is .Some(w) {
+            let v = sh.eval_word(w)
+            if v.starts_with("0.0.0.0") {
+                sh.add(Kind.ExposesPort, "told to listen on 0.0.0.0")
+            }
+        }
+    }
+    let input = Stdin {
+        text: if stdin.text is .Some(t) { .Some(t.clone()) } else { .None },
+        piped: stdin.piped,
+        downloaded: stdin.downloaded,
+    }
+    let replaced = sh.apply_redirs(redirects, mut input)
+
+    let words: Vec<str> = []
+    for wn in word_nodes {
+        let w = sh.eval_word(wn)
+        if wn.single_unquoted_var {
+            for part in move split_ws(w) {
+                words.push(move part)
+            }
+        } else {
+            words.push(move w)
+        }
+    }
+
+    if !replaced.is_empty() && !words.is_empty() {
+        let content: Option<str> = if words.len() == 1 && words[0] == "cat" {
+            if input.text is .Some(t) { .Some(t.clone()) } else { .None }
+        } else if words[0] == "echo" || words[0] == "printf" {
+            let rest = vec_slice_from(words, 1)
+            .Some(std.text.join(rest, " "))
+        } else {
+            .None
+        }
+        if content is .Some(c) {
+            for path in replaced {
+                sh.record_write(path, c)
+            }
+        }
+    }
+
+    prog_run(mut sh, words, input)
+}
+
+fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8 || s.byte(i) == 10u8 || s.byte(i) == 13u8) {
+            i = i + 1
+        }
+        let start = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 && s.byte(i) != 10u8 && s.byte(i) != 13u8 {
+            i = i + 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+fn Shell.eval_printed(mut sh: Shell, stmt: Stmt) -> Option<str> needs { ScriptReader } {
+    match stmt {
+        Stmt.Command { assigns: _, words, redirects } => {
+            if words.is_empty() {
+                return .None
+            }
+            let cmd_name = words[0].raw
+            if cmd_name == "cat" && words.len() == 1 {
+                for r in redirects {
+                    match r {
+                        Redir.HereDoc { quoted, body } => {
+                            if quoted {
+                                return .Some(body.clone())
+                            } else {
+                                return .Some(sh.expand_heredoc_body(body))
+                            }
+                        }
+                        Redir.HereString { word } => {
+                            return .Some(sh.eval_word(word))
+                        }
+                        _ => {}
+                    }
+                }
+                return .None
+            }
+            if cmd_name != "echo" && cmd_name != "printf" {
+                return .None
+            }
+            let kept = sh.effects.len()
+            let vals: Vec<str> = []
+            let i: u64 = 1
+            while i < words.len() {
+                vals.push(sh.eval_word(words[i]))
+                i = i + 1
+            }
+            sh.effects.truncate(kept)
+            .Some(std.text.join(vals, " "))
+        }
+        _ => .None,
+    }
+}
+
+fn Shell.eval_word(mut sh: Shell, wn: WordNode) -> str needs { ScriptReader } {
+    if sh.depth >= MAX_DEPTH {
+        sh.add(Kind.Opaque, "command is nested too deeply")
+        return hole_str()
+    }
+    sh.depth = sh.depth + 1
+    let out = std.bytes.Bytes.new()
+    for part in wn.parts {
+        let s = sh.eval_word_part(part)
+        out.push_str(s)
+        if out.len() > MAX_WORD_BYTES {
+            sh.depth = sh.depth - 1
+            return hole_str()
+        }
+    }
+    sh.depth = sh.depth - 1
+    let res = try { out.to_str()? } catch { _ => "" }
+    if res.len() > MAX_WORD_BYTES { hole_str() } else { res }
+}
+
+fn Shell.eval_word_part(mut sh: Shell, part: WordPart) -> str needs { ScriptReader } {
+    match part {
+        WordPart.Lit { text } => text.clone(),
+        WordPart.RawLit { text } => text.clone(),
+        WordPart.DoubleQuoted { parts } => {
+            let out = std.bytes.Bytes.new()
+            for p in parts {
+                out.push_str(sh.eval_word_part(p))
+            }
+            try { out.to_str()? } catch { _ => "" }
+        }
+        WordPart.Var { name } => {
+            if sh.scope.vars.get_view(name) is .Some(v) {
+                v.to_owned()
+            } else {
+                hole_str()
+            }
+        }
+        WordPart.Expansion { raw: _, name, inner } => {
+            for s in inner {
+                sh.visit_stmt(s, stdin_default())
+            }
+            if name is .Some(n) {
+                if sh.scope.vars.get_view(n) is .Some(v) {
+                    return v.to_owned()
+                }
+            }
+            hole_str()
+        }
+        WordPart.CmdSubst { raw, body } => {
+            let saved = sh.clone_scope()
+            for s in body {
+                sh.visit_stmt(s, stdin_default())
+            }
+            sh.scope = move saved
+            let inner = raw.clone()
+            if inner.starts_with("$(") && inner.ends_with(")") && inner.len() >= 3 {
+                inner = inner[2..(inner.len() - 1)].clone()
+            } else if inner.starts_with("`") && inner.ends_with("`") {
+                inner = inner[1..(inner.len() - 1)].clone()
+            }
+            let trimmed = inner.trim()
+            if trimmed.starts_with("mktemp") && !trimmed.contains(";") && !trimmed.contains("|") && !trimmed.contains("&") {
+                return "/tmp/mktemp/new"
+            }
+            if trimmed == "pwd" {
+                return if sh.scope.cwd is .Some(c) { c.clone() } else { hole_str() }
+            }
+            if text_downloads(raw) {
+                return downloaded_hole_str()
+            }
+            hole_str()
+        }
+        WordPart.ProcSubst { raw, body } => {
+            let saved = sh.clone_scope()
+            for s in body {
+                sh.visit_stmt(s, stdin_default())
+            }
+            sh.scope = move saved
+            if text_downloads(raw) {
+                downloaded_hole_str()
+            } else {
+                hole_str()
+            }
+        }
+        WordPart.BraceExpansion => hole_str(),
+        WordPart.Hole => hole_str(),
+    }
+}
+
+fn text_downloads(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8 || s.byte(i) == 10u8 || s.byte(i) == 40u8 || s.byte(i) == 41u8 || s.byte(i) == 96u8) {
+            i = i + 1
+        }
+        let start = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 && s.byte(i) != 10u8 && s.byte(i) != 40u8 && s.byte(i) != 41u8 && s.byte(i) != 96u8 {
+            i = i + 1
+        }
+        if i > start {
+            let w = s[start..i]
+            let base = if rsplit_once_slash(w) is .Some((_, b)) { b } else { w.clone() }
+            if base == "curl" || base == "wget" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn stmt_downloads(stmt: Stmt) -> bool {
+    match stmt {
+        Stmt.Command { assigns: _, words, redirects: _ } => {
+            for w in words {
+                if text_downloads(w.raw) {
+                    return true
+                }
+            }
+            false
+        }
+        Stmt.Pipeline { stages } => {
+            for s in stages {
+                if stmt_downloads(s) { return true }
+            }
+            false
+        }
+        Stmt.List { items } => {
+            for s in items {
+                if stmt_downloads(s) { return true }
+            }
+            false
+        }
+        Stmt.Redirected { body, redirects: _ } => {
+            for s in body {
+                if stmt_downloads(s) { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn analyze_shell(command: str, ctx: Context) -> AnalysisReport needs { ScriptReader } {
+    let sh = shell_new(ctx)
+    let cleaned = command.replace(hole_str(), " ").replace(downloaded_str(), " ")
+    sh.run_code(cleaned)
+
+    // Deduplicate findings preserving order
+    let seen: Set<Finding> = Set.new()
+    let deduped: Vec<Finding> = []
+    for f in move sh.effects {
+        let key = Finding {
+            effect: Effect {
+                kind: f.effect.kind,
+                detail: f.effect.detail.clone(),
+                target: if f.effect.target is .Some(t) { .Some(t.clone()) } else { .None },
+            },
+            plain_detail: if f.plain_detail is .Some(p) { .Some(p.clone()) } else { .None },
+        }
+        if seen.insert(move key) {
+            deduped.push(move f)
+        }
+    }
+
+    let combos = combinations(deduped, sh.signals)
+    for c in move combos {
+        deduped.push(finding_from(move c))
+    }
+
+    AnalysisReport {
+        effects: move deduped,
+        signals: move sh.signals,
+        written: move sh.written,
+        worktrees: move sh.worktrees,
+    }
+}

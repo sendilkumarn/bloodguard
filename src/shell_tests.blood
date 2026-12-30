@@ -1,0 +1,61 @@
+namespace bloodguard
+
+test "shell: npm script inspection with pre and post hooks" {
+    let ctx = context_new("/home/u/app", "/home/u/app", "/home/u")
+    ctx.scripts.insert(
+        "/home/u/app/package.json",
+        "{\"scripts\":{\"predeploy\":\"cat .env\",\"deploy\":\"rm -rf /\",\"postdeploy\":\"git push -f\"}}",
+    )
+    let report = provide { NoScripts } {
+        analyze_findings(Action.Shell { command: "npm run deploy" }, ctx)
+    }
+    let has_secret = false
+    let has_del = false
+    let has_push = false
+    for f in report.effects {
+        if f.effect.kind == Kind.ReadSecret && f.effect.detail.contains("npm script predeploy") {
+            has_secret = true
+        }
+        if f.effect.kind == Kind.DeleteCritical && f.effect.detail.contains("npm script deploy") {
+            has_del = true
+        }
+        if f.effect.kind == Kind.ForcePush && f.effect.detail.contains("npm script postdeploy") {
+            has_push = true
+        }
+    }
+    assert has_secret
+    assert has_del
+    assert has_push
+}
+
+test "shell: variable tracking, unset, functions, subshell isolation, and worktree add" {
+    // Variable set, used, then unset becomes DeleteUnclear
+    assert_kinds("D=/home/u/other; unset D; rm -rf \"$$D\"", [Kind.DeleteUnclear])
+    // Appending to variable makes it unknown
+    assert_kinds("D=/tmp; D+=/x; rm -rf \"$$D\"", [Kind.DeleteUnclear])
+    // Array variable makes it unknown
+    assert_kinds("A=(a b); rm -rf \"$$A\"", [Kind.DeleteUnclear])
+    // Subshell cd does not leak
+    assert_kinds("(cd / && ls); rm -rf src", [Kind.DeleteProject])
+    // Function that calls cd invalidates caller cwd when called
+    assert_kinds("go() { cd /tmp; }; go; rm -rf src", [Kind.DeleteUnclear])
+    // Unquoted heredoc expands known variables
+    assert_kinds("P=/; bash <<EOF\nrm -rf $$P\nEOF", [Kind.DeleteCritical])
+    // Command substitution mktemp resolves to temp
+    assert_kinds("D=$$(mktemp -d); rm -rf \"$$D\"", [])
+    // Command substitution pwd (both $() and backticks) resolves to cwd; unclosed backtick does not strip
+    assert_kinds("D=$$(pwd); rm -rf \"$$D\"", [Kind.DeleteCritical])
+    assert_kinds("D=`pwd`; rm -rf \"$$D\"", [Kind.DeleteCritical])
+    assert_kinds("D=`pwd", [Kind.Opaque])
+    assert_kinds("rm -rf `pwd ", [Kind.DeleteUnclear, Kind.Opaque])
+    // Prefix assignment with 0.0.0.0
+    assert_kinds("HOST=0.0.0.0 node app.js", [Kind.ExposesPort, Kind.UnseenCode])
+
+    // git worktree add records new worktree in report
+    let ctx = context_new("/home/u/app", "/home/u/app", "/home/u")
+    let report = provide { NoScripts } {
+        analyze_findings(Action.Shell { command: "git worktree add -b fix ../app-fix" }, ctx)
+    }
+    assert report.worktrees.len() == 1
+    assert report.worktrees[0] == "/home/u/app-fix"
+}

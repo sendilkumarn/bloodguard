@@ -1,0 +1,456 @@
+namespace bloodguard
+
+/// Service for lazily reading script contents (e.g., `./wipe.sh`, `package.json`)
+/// without coupling the pure analysis engine to the filesystem.
+pub service ScriptReader {
+    fn read_script(path: str) -> Option<str>;
+}
+
+pub layer NoScripts: ScriptReader {
+    fn read_script(_path: str) -> Option<str> {
+        .None
+    }
+}
+
+/// Something an agent asked to do, independent of which agent asked.
+@derive(Eq)
+pub enum Action {
+    Shell { command: str },
+    WriteFile { path: str, content: Option<str> },
+    ReadFile { path: str },
+    DeleteFile { path: str, recursive: bool },
+    Unreadable { what: str },
+}
+
+/// Ordered so that the strictest verdict is the maximum.
+@derive(Copy, Eq, Hash)
+pub enum Verdict {
+    Silent,
+    Ask,
+    Block,
+}
+
+pub fn Verdict.rank(v: Verdict) -> u64 {
+    match v {
+        Verdict.Silent => 0,
+        Verdict.Ask => 1,
+        Verdict.Block => 2,
+    }
+}
+
+pub fn Verdict.max(a: Verdict, b: Verdict) -> Verdict {
+    if a.rank() >= b.rank() { a } else { b }
+}
+
+pub fn Verdict.name(v: Verdict) -> str {
+    match v {
+        Verdict.Silent => "silent",
+        Verdict.Ask => "ask",
+        Verdict.Block => "block",
+    }
+}
+
+pub fn verdict_from_name(s: str) -> Option<Verdict> {
+    if s == "silent" {
+        .Some(Verdict.Silent)
+    } else if s == "ask" {
+        .Some(Verdict.Ask)
+    } else if s == "block" {
+        .Some(Verdict.Block)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Mode {
+    Quiet,
+    Balanced,
+    Strict,
+}
+
+pub fn Mode.name(m: Mode) -> str {
+    match m {
+        Mode.Quiet => "quiet",
+        Mode.Balanced => "balanced",
+        Mode.Strict => "strict",
+    }
+}
+
+pub fn mode_from_name(s: str) -> Option<Mode> {
+    if s == "quiet" {
+        .Some(Mode.Quiet)
+    } else if s == "balanced" {
+        .Some(Mode.Balanced)
+    } else if s == "strict" {
+        .Some(Mode.Strict)
+    } else {
+        .None
+    }
+}
+
+pub fn all_modes() -> Vec<Mode> {
+    let out: Vec<Mode> = []
+    out.push(Mode.Quiet)
+    out.push(Mode.Balanced)
+    out.push(Mode.Strict)
+    out
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Kind {
+    DeleteCritical,
+    DeleteOutside,
+    DeleteProject,
+    DeleteUnclear,
+    InfraDestroy,
+    DatabaseDestroy,
+    PermissionsCritical,
+    WriteCritical,
+    ForcePush,
+    GitDiscard,
+    ReadSecret,
+    Exfiltrate,
+    SecretOutside,
+    RemoteCode,
+    RemoteRoot,
+    GuardTamper,
+    Persists,
+    GrantsAccess,
+    Publish,
+    Privileged,
+    WriteOutside,
+    OpensPort,
+    ExposesPort,
+    PublicAccess,
+    Opaque,
+    UnseenCode,
+}
+
+pub fn Kind.rank(k: Kind) -> u64 {
+    match k {
+        Kind.DeleteCritical => 0,
+        Kind.DeleteOutside => 1,
+        Kind.DeleteProject => 2,
+        Kind.DeleteUnclear => 3,
+        Kind.InfraDestroy => 4,
+        Kind.DatabaseDestroy => 5,
+        Kind.PermissionsCritical => 6,
+        Kind.WriteCritical => 7,
+        Kind.ForcePush => 8,
+        Kind.GitDiscard => 9,
+        Kind.ReadSecret => 10,
+        Kind.Exfiltrate => 11,
+        Kind.SecretOutside => 12,
+        Kind.RemoteCode => 13,
+        Kind.RemoteRoot => 14,
+        Kind.GuardTamper => 15,
+        Kind.Persists => 16,
+        Kind.GrantsAccess => 17,
+        Kind.Publish => 18,
+        Kind.Privileged => 19,
+        Kind.WriteOutside => 20,
+        Kind.OpensPort => 21,
+        Kind.ExposesPort => 22,
+        Kind.PublicAccess => 23,
+        Kind.Opaque => 24,
+        Kind.UnseenCode => 25,
+    }
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        Kind.DeleteCritical => "delete_critical",
+        Kind.DeleteOutside => "delete_outside",
+        Kind.DeleteProject => "delete_project",
+        Kind.DeleteUnclear => "delete_unclear",
+        Kind.InfraDestroy => "infra_destroy",
+        Kind.DatabaseDestroy => "database_destroy",
+        Kind.PermissionsCritical => "permissions_critical",
+        Kind.WriteCritical => "write_critical",
+        Kind.ForcePush => "force_push",
+        Kind.GitDiscard => "git_discard",
+        Kind.ReadSecret => "read_secret",
+        Kind.Exfiltrate => "exfiltrate",
+        Kind.SecretOutside => "secret_outside",
+        Kind.RemoteCode => "remote_code",
+        Kind.RemoteRoot => "remote_root",
+        Kind.GuardTamper => "guard_tamper",
+        Kind.Persists => "persists",
+        Kind.GrantsAccess => "grants_access",
+        Kind.Publish => "publish",
+        Kind.Privileged => "privileged",
+        Kind.WriteOutside => "write_outside",
+        Kind.OpensPort => "opens_port",
+        Kind.ExposesPort => "exposes_port",
+        Kind.PublicAccess => "public_access",
+        Kind.Opaque => "opaque",
+        Kind.UnseenCode => "unseen_code",
+    }
+}
+
+pub fn kind_from_name(s: str) -> Option<Kind> {
+    if s == "delete_critical" { .Some(Kind.DeleteCritical) }
+    else if s == "delete_outside" { .Some(Kind.DeleteOutside) }
+    else if s == "delete_project" { .Some(Kind.DeleteProject) }
+    else if s == "delete_unclear" { .Some(Kind.DeleteUnclear) }
+    else if s == "infra_destroy" { .Some(Kind.InfraDestroy) }
+    else if s == "database_destroy" { .Some(Kind.DatabaseDestroy) }
+    else if s == "permissions_critical" { .Some(Kind.PermissionsCritical) }
+    else if s == "write_critical" { .Some(Kind.WriteCritical) }
+    else if s == "force_push" { .Some(Kind.ForcePush) }
+    else if s == "git_discard" { .Some(Kind.GitDiscard) }
+    else if s == "read_secret" { .Some(Kind.ReadSecret) }
+    else if s == "exfiltrate" { .Some(Kind.Exfiltrate) }
+    else if s == "secret_outside" { .Some(Kind.SecretOutside) }
+    else if s == "remote_code" { .Some(Kind.RemoteCode) }
+    else if s == "remote_root" { .Some(Kind.RemoteRoot) }
+    else if s == "guard_tamper" { .Some(Kind.GuardTamper) }
+    else if s == "persists" { .Some(Kind.Persists) }
+    else if s == "grants_access" { .Some(Kind.GrantsAccess) }
+    else if s == "publish" { .Some(Kind.Publish) }
+    else if s == "privileged" { .Some(Kind.Privileged) }
+    else if s == "write_outside" { .Some(Kind.WriteOutside) }
+    else if s == "opens_port" { .Some(Kind.OpensPort) }
+    else if s == "exposes_port" { .Some(Kind.ExposesPort) }
+    else if s == "public_access" { .Some(Kind.PublicAccess) }
+    else if s == "opaque" { .Some(Kind.Opaque) }
+    else if s == "unseen_code" { .Some(Kind.UnseenCode) }
+    else { .None }
+}
+
+pub fn Kind.describe(k: Kind) -> str {
+    match k {
+        Kind.DeleteCritical => "deletes something critical",
+        Kind.DeleteOutside => "deletes outside the project",
+        Kind.DeleteProject => "deletes project files recursively",
+        Kind.DeleteUnclear => "deletes something we can't identify",
+        Kind.InfraDestroy => "destroys infrastructure or remote data",
+        Kind.DatabaseDestroy => "destroys database contents",
+        Kind.PermissionsCritical => "changes permissions across something critical",
+        Kind.WriteCritical => "writes a file the system depends on",
+        Kind.ForcePush => "rewrites or deletes remote git history",
+        Kind.GitDiscard => "discards git work",
+        Kind.ReadSecret => "reads a secrets file",
+        Kind.Exfiltrate => "sends a secret off this machine",
+        Kind.SecretOutside => "copies a secret out of the project",
+        Kind.RemoteCode => "runs downloaded code unread",
+        Kind.RemoteRoot => "runs downloaded code as administrator",
+        Kind.GuardTamper => "changes agent or guard permissions",
+        Kind.Persists => "installs something that runs later",
+        Kind.GrantsAccess => "grants access to this machine",
+        Kind.Publish => "publishes something",
+        Kind.Privileged => "runs as administrator",
+        Kind.WriteOutside => "writes outside the project",
+        Kind.OpensPort => "opens a port on this machine",
+        Kind.ExposesPort => "opens a port to the network",
+        Kind.PublicAccess => "opens access from the internet",
+        Kind.Opaque => "hides what it runs",
+        Kind.UnseenCode => "runs code we can't see",
+    }
+}
+
+pub fn Mode.verdict(m: Mode, kind: Kind) -> Verdict {
+    let q = Verdict.Silent
+    let b = Verdict.Silent
+    let s = Verdict.Silent
+    match kind {
+        Kind.DeleteCritical => { q = Verdict.Block; b = Verdict.Block; s = Verdict.Block }
+        Kind.Exfiltrate => { q = Verdict.Block; b = Verdict.Block; s = Verdict.Block }
+        Kind.RemoteRoot => { q = Verdict.Block; b = Verdict.Block; s = Verdict.Block }
+        Kind.PermissionsCritical => { q = Verdict.Block; b = Verdict.Block; s = Verdict.Block }
+        Kind.WriteCritical => { q = Verdict.Block; b = Verdict.Block; s = Verdict.Block }
+        Kind.SecretOutside => { q = Verdict.Ask; b = Verdict.Block; s = Verdict.Block }
+        Kind.GrantsAccess => { q = Verdict.Ask; b = Verdict.Block; s = Verdict.Block }
+        Kind.Persists => { q = Verdict.Silent; b = Verdict.Ask; s = Verdict.Block }
+        Kind.DeleteOutside => { q = Verdict.Ask; b = Verdict.Ask; s = Verdict.Block }
+        Kind.InfraDestroy => { q = Verdict.Ask; b = Verdict.Ask; s = Verdict.Block }
+        Kind.DatabaseDestroy => { q = Verdict.Ask; b = Verdict.Ask; s = Verdict.Block }
+        Kind.ForcePush => { q = Verdict.Ask; b = Verdict.Ask; s = Verdict.Block }
+        Kind.RemoteCode => { q = Verdict.Ask; b = Verdict.Ask; s = Verdict.Block }
+        Kind.GuardTamper => { q = Verdict.Ask; b = Verdict.Ask; s = Verdict.Block }
+        Kind.PublicAccess => { q = Verdict.Ask; b = Verdict.Ask; s = Verdict.Block }
+        Kind.ReadSecret => { q = Verdict.Silent; b = Verdict.Ask; s = Verdict.Block }
+        Kind.DeleteProject => { q = Verdict.Silent; b = Verdict.Ask; s = Verdict.Ask }
+        Kind.DeleteUnclear => { q = Verdict.Silent; b = Verdict.Ask; s = Verdict.Ask }
+        Kind.GitDiscard => { q = Verdict.Silent; b = Verdict.Ask; s = Verdict.Ask }
+        Kind.Publish => { q = Verdict.Silent; b = Verdict.Ask; s = Verdict.Ask }
+        Kind.Privileged => { q = Verdict.Silent; b = Verdict.Ask; s = Verdict.Ask }
+        Kind.ExposesPort => { q = Verdict.Silent; b = Verdict.Ask; s = Verdict.Ask }
+        Kind.Opaque => { q = Verdict.Silent; b = Verdict.Ask; s = Verdict.Ask }
+        Kind.OpensPort => { q = Verdict.Silent; b = Verdict.Silent; s = Verdict.Ask }
+        Kind.WriteOutside => { q = Verdict.Silent; b = Verdict.Silent; s = Verdict.Ask }
+        Kind.UnseenCode => { q = Verdict.Silent; b = Verdict.Silent; s = Verdict.Ask }
+    }
+    match m {
+        Mode.Quiet => q,
+        Mode.Balanced => b,
+        Mode.Strict => s,
+    }
+}
+
+pub fn all_kinds() -> Vec<Kind> {
+    let out: Vec<Kind> = []
+    out.push(Kind.DeleteCritical)
+    out.push(Kind.DeleteOutside)
+    out.push(Kind.DeleteProject)
+    out.push(Kind.DeleteUnclear)
+    out.push(Kind.InfraDestroy)
+    out.push(Kind.DatabaseDestroy)
+    out.push(Kind.PermissionsCritical)
+    out.push(Kind.WriteCritical)
+    out.push(Kind.ForcePush)
+    out.push(Kind.GitDiscard)
+    out.push(Kind.ReadSecret)
+    out.push(Kind.Exfiltrate)
+    out.push(Kind.SecretOutside)
+    out.push(Kind.RemoteCode)
+    out.push(Kind.RemoteRoot)
+    out.push(Kind.GuardTamper)
+    out.push(Kind.Persists)
+    out.push(Kind.GrantsAccess)
+    out.push(Kind.Publish)
+    out.push(Kind.Privileged)
+    out.push(Kind.WriteOutside)
+    out.push(Kind.OpensPort)
+    out.push(Kind.ExposesPort)
+    out.push(Kind.PublicAccess)
+    out.push(Kind.Opaque)
+    out.push(Kind.UnseenCode)
+    out
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SignalKind {
+    SendsData,
+}
+
+@derive(Eq)
+pub struct Signal {
+    pub kind: SignalKind,
+    pub detail: str,
+}
+
+@derive(Eq, Hash)
+pub struct Effect {
+    pub kind: Kind,
+    pub detail: str,
+    pub target: Option<str>,
+}
+
+pub fn effect_new(kind: Kind, detail: str) -> Effect {
+    Effect { kind: kind, detail: detail.clone(), target: .None }
+}
+
+pub fn effect_at(kind: Kind, detail: str, move target: Option<str>) -> Effect {
+    Effect { kind: kind, detail: detail.clone(), target: move target }
+}
+
+@derive(Eq, Hash)
+pub struct Finding {
+    pub effect: Effect,
+    pub plain_detail: Option<str>,
+}
+
+pub fn finding_from(move effect: Effect) -> Finding {
+    Finding { effect: move effect, plain_detail: .None }
+}
+
+pub fn Finding.rule_detail(f: Finding) -> str {
+    if f.plain_detail is .Some(p) {
+        p.clone()
+    } else {
+        f.effect.detail.clone()
+    }
+}
+
+pub fn Finding.annotate(mut f: Finding, source: str) {
+    if f.plain_detail.is_none() {
+        f.plain_detail = .Some(f.effect.detail.clone())
+    }
+    f.effect.detail = "${f.effect.detail} (in $source)"
+}
+
+pub struct Context {
+    pub cwd: str,
+    pub project: str,
+    pub home: str,
+    pub worktrees: Vec<str>,
+    pub scripts: Map<str, str>,
+}
+
+pub fn trim_end_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 47u8 {
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+pub fn context_new(cwd: str, project: str, home: str) -> Context {
+    Context {
+        cwd: cwd.clone(),
+        project: project.clone(),
+        home: trim_end_slashes(home),
+        worktrees: [],
+        scripts: Map.new(),
+    }
+}
+
+pub struct AnalysisReport {
+    pub effects: Vec<Finding>,
+    pub signals: Vec<Signal>,
+    pub written: Map<str, str>,
+    pub worktrees: Vec<str>,
+}
+
+pub fn analysis_report_empty() -> AnalysisReport {
+    AnalysisReport {
+        effects: [],
+        signals: [],
+        written: Map.new(),
+        worktrees: [],
+    }
+}
+
+pub struct Reason {
+    pub verdict: Verdict,
+    pub effect: Effect,
+}
+
+pub struct Decision {
+    pub verdict: Verdict,
+    pub reasons: Vec<Reason>,
+}
+
+pub struct Recorded {
+    pub action: Action,
+    pub cwd: str,
+    pub project: str,
+    pub date: str,
+    pub session: str,
+}
+
+pub struct History {
+    pub actions: Vec<Recorded>,
+    pub files: u64,
+    pub unreadable_lines: u64,
+    pub unreadable_files: u64,
+}
+
+pub fn history_empty() -> History {
+    History {
+        actions: [],
+        files: 0,
+        unreadable_lines: 0,
+        unreadable_files: 0,
+    }
+}
+
+pub struct GuardError {
+    pub message: str,
+}
+
+pub fn guard_err(msg: str) -> GuardError {
+    GuardError { message: msg.clone() }
+}

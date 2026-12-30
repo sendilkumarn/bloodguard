@@ -1,0 +1,59 @@
+namespace bloodguard
+
+/// Small backtracking glob matcher for `[[allow]]` patterns (`*`, `**`, `?`).
+/// A trailing `/**` also matches the directory itself.
+pub fn glob_matches(pattern: str, text: str) -> bool {
+    if pattern.ends_with("/**") {
+        let prefix = pattern[0..(pattern.len() - 3)]
+        if text == prefix {
+            return true
+        }
+    }
+    glob_walk(pattern, text)
+}
+
+fn glob_walk(pattern: str, text: str) -> bool {
+    let plen = pattern.len()
+    let tlen = text.len()
+    let p: u64 = 0
+    let t: u64 = 0
+    let has_retry = false
+    let rp: u64 = 0
+    let rt: u64 = 0
+    let rdeep = false
+
+    while true {
+        if p < plen {
+            let pc = pattern.byte(p)
+            if pc == 42u8 { // '*'
+                let deep = (p + 1 < plen) && (pattern.byte(p + 1) == 42u8)
+                p = p + (if deep { 2u64 } else { 1u64 })
+                has_retry = true
+                rp = p
+                rt = t
+                rdeep = deep
+                continue
+            }
+            if pc == 63u8 && t < tlen && text.byte(t) != 47u8 { // '?' and not '/'
+                p = p + 1
+                t = t + 1
+                continue
+            }
+            if t < tlen && text.byte(t) == pc {
+                p = p + 1
+                t = t + 1
+                continue
+            }
+        } else if t == tlen {
+            return true
+        }
+        if has_retry && rt < tlen && (rdeep || text.byte(rt) != 47u8) {
+            p = rp
+            t = rt + 1
+            rt = t
+        } else {
+            return false
+        }
+    }
+    false
+}

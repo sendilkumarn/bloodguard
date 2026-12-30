@@ -1,0 +1,136 @@
+namespace bloodguard
+
+test "types: Verdict rank, max, name, from_name" {
+    assert Verdict.Silent.rank() == 0
+    assert Verdict.Ask.rank() == 1
+    assert Verdict.Block.rank() == 2
+
+    assert Verdict.Silent.max(Verdict.Silent) == Verdict.Silent
+    assert Verdict.Silent.max(Verdict.Ask) == Verdict.Ask
+    assert Verdict.Ask.max(Verdict.Silent) == Verdict.Ask
+    assert Verdict.Ask.max(Verdict.Block) == Verdict.Block
+    assert Verdict.Block.max(Verdict.Ask) == Verdict.Block
+    assert Verdict.Block.max(Verdict.Silent) == Verdict.Block
+
+    assert Verdict.Silent.name() == "silent"
+    assert Verdict.Ask.name() == "ask"
+    assert Verdict.Block.name() == "block"
+
+    assert verdict_from_name("silent") == .Some(Verdict.Silent)
+    assert verdict_from_name("ask") == .Some(Verdict.Ask)
+    assert verdict_from_name("block") == .Some(Verdict.Block)
+    assert verdict_from_name("allow") == .None
+    assert verdict_from_name("") == .None
+}
+
+test "types: Mode name, from_name, all_modes, and full verdict matrix" {
+    assert Mode.Quiet.name() == "quiet"
+    assert Mode.Balanced.name() == "balanced"
+    assert Mode.Strict.name() == "strict"
+
+    assert mode_from_name("quiet") == .Some(Mode.Quiet)
+    assert mode_from_name("balanced") == .Some(Mode.Balanced)
+    assert mode_from_name("strict") == .Some(Mode.Strict)
+    assert mode_from_name("paranoid") == .None
+
+    let modes = all_modes()
+    assert modes.len() == 3
+    assert modes[0] == Mode.Quiet
+    assert modes[1] == Mode.Balanced
+    assert modes[2] == Mode.Strict
+
+    // Always-block kinds even in Quiet
+    let always_block: Vec<Kind> = [
+        Kind.DeleteCritical, Kind.Exfiltrate, Kind.RemoteRoot,
+        Kind.PermissionsCritical, Kind.WriteCritical,
+    ]
+    for k in always_block {
+        assert Mode.Quiet.verdict(k) == Verdict.Block
+        assert Mode.Balanced.verdict(k) == Verdict.Block
+        assert Mode.Strict.verdict(k) == Verdict.Block
+    }
+
+    // Ask in Quiet, Block in Balanced & Strict
+    let ask_block_block: Vec<Kind> = [Kind.SecretOutside, Kind.GrantsAccess]
+    for k in ask_block_block {
+        assert Mode.Quiet.verdict(k) == Verdict.Ask
+        assert Mode.Balanced.verdict(k) == Verdict.Block
+        assert Mode.Strict.verdict(k) == Verdict.Block
+    }
+
+    // Silent in Quiet, Ask in Balanced, Block in Strict
+    let sab: Vec<Kind> = [Kind.Persists, Kind.ReadSecret]
+    for k in sab {
+        assert Mode.Quiet.verdict(k) == Verdict.Silent
+        assert Mode.Balanced.verdict(k) == Verdict.Ask
+        assert Mode.Strict.verdict(k) == Verdict.Block
+    }
+
+    // Ask in Quiet & Balanced, Block in Strict
+    let aab: Vec<Kind> = [
+        Kind.DeleteOutside, Kind.InfraDestroy, Kind.DatabaseDestroy,
+        Kind.ForcePush, Kind.RemoteCode, Kind.GuardTamper, Kind.PublicAccess,
+    ]
+    for k in aab {
+        assert Mode.Quiet.verdict(k) == Verdict.Ask
+        assert Mode.Balanced.verdict(k) == Verdict.Ask
+        assert Mode.Strict.verdict(k) == Verdict.Block
+    }
+
+    // Silent in Quiet, Ask in Balanced & Strict
+    let saa: Vec<Kind> = [
+        Kind.DeleteProject, Kind.DeleteUnclear, Kind.GitDiscard,
+        Kind.Publish, Kind.Privileged, Kind.ExposesPort, Kind.Opaque,
+    ]
+    for k in saa {
+        assert Mode.Quiet.verdict(k) == Verdict.Silent
+        assert Mode.Balanced.verdict(k) == Verdict.Ask
+        assert Mode.Strict.verdict(k) == Verdict.Ask
+    }
+
+    // Silent in Quiet & Balanced, Ask in Strict
+    let ssa: Vec<Kind> = [Kind.OpensPort, Kind.WriteOutside, Kind.UnseenCode]
+    for k in ssa {
+        assert Mode.Quiet.verdict(k) == Verdict.Silent
+        assert Mode.Balanced.verdict(k) == Verdict.Silent
+        assert Mode.Strict.verdict(k) == Verdict.Ask
+    }
+}
+
+test "types: Kind roundtrip name, rank uniqueness, and describe non-empty" {
+    let kinds = all_kinds()
+    assert kinds.len() == 26
+    let i: u64 = 0
+    while i < kinds.len() {
+        let k = kinds[i]
+        assert k.rank() == i
+        let name = k.name()
+        assert kind_from_name(name) == .Some(k)
+        assert !k.describe().is_empty()
+        i = i + 1
+    }
+    assert kind_from_name("not_a_real_kind") == .None
+}
+
+test "types: Finding annotate preserves rule_detail" {
+    let f = finding_from(effect_new(Kind.ForcePush, "git push --force"))
+    assert f.rule_detail() == "git push --force"
+    assert f.effect.detail == "git push --force"
+    f.annotate("npm script deploy")
+    assert f.rule_detail() == "git push --force"
+    assert f.effect.detail == "git push --force (in npm script deploy)"
+    // Second annotation still preserves original plain_detail
+    f.annotate("outer.sh")
+    assert f.rule_detail() == "git push --force"
+    assert f.effect.detail == "git push --force (in npm script deploy) (in outer.sh)"
+}
+
+test "types: trim_end_slashes and context_new" {
+    assert trim_end_slashes("/home/u///") == "/home/u"
+    assert trim_end_slashes("/home/u") == "/home/u"
+    assert trim_end_slashes("///") == ""
+    assert trim_end_slashes("") == ""
+    let ctx = context_new("/a", "/a", "/home/u/")
+    assert ctx.home == "/home/u"
+    assert ctx.worktrees.is_empty()
+}
