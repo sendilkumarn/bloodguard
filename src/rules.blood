@@ -1,0 +1,305 @@
+namespace bloodguard
+
+pub struct Allow {
+    pub rule: Kind,
+    pub paths: Vec<str>,
+    pub commands: Vec<str>,
+}
+
+pub fn expand_tilde(pattern: str, home: str) -> str {
+    if pattern == "~" {
+        return home.clone()
+    }
+    if pattern.starts_with("~/") {
+        let rest = pattern[1..pattern.len()]
+        return "$home$rest"
+    }
+    pattern.clone()
+}
+
+pub fn Allow.covers(a: Allow, effect: Effect, home: str, rule_detail: str) -> bool {
+    if effect.target is .Some(target) {
+        for p in a.paths {
+            if glob_matches(expand_tilde(p, home), target) {
+                return true
+            }
+        }
+    }
+    for c in a.commands {
+        if glob_matches(c, rule_detail) || glob_matches(c, effect.detail) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Allow.problem(a: Allow) -> Option<str> {
+    if a.paths.is_empty() && a.commands.is_empty() {
+        let rname = a.rule.name()
+        return .Some("[[allow]] for `$rname` lists no paths and no commands. To turn a rule off everywhere, set it to \"silent\" under [rules] instead.")
+    }
+    for p in a.paths {
+        if !p.starts_with("/") && !p.starts_with("~") {
+            return .Some("[[allow]] path `$p` must start with `/` or `~/`: paths are matched after being resolved, so a relative one never matches.")
+        }
+    }
+    .None
+}
+
+pub struct RulesFile {
+    pub mode: Option<Mode>,
+    pub rules: Map<Kind, Verdict>,
+    pub trust: Vec<str>,
+    pub allow: Vec<Allow>,
+}
+
+pub fn rules_file_default() -> RulesFile {
+    RulesFile {
+        mode: .None,
+        rules: Map.new(),
+        trust: [],
+        allow: [],
+    }
+}
+
+pub struct Rules {
+    pub user: RulesFile,
+    pub project: Option<RulesFile>,
+    pub home: str,
+}
+
+pub fn rules_default() -> Rules {
+    Rules {
+        user: rules_file_default(),
+        project: .None,
+        home: "",
+    }
+}
+
+pub fn rules_from_mode(mode: Mode) -> Rules {
+    let rf = rules_file_default()
+    rf.mode = .Some(mode)
+    Rules {
+        user: move rf,
+        project: .None,
+        home: "",
+    }
+}
+
+fn parse_rules_file(text: str) -> RulesFile fails { GuardError } {
+    let doc = try { toml.parse(text)? } catch { e => {
+        fail guard_err("invalid TOML: ${e}")
+    } }
+    let rf = rules_file_default()
+    match doc {
+        toml.Value.Table { entries } => {
+            for entry in entries {
+                if entry.key == "mode" {
+                    match entry.value {
+                        toml.Value.Str { v } => {
+                            let .Some(m) = mode_from_name(v) else {
+                                fail guard_err("unknown mode `$v` (expected \"quiet\", \"balanced\", or \"strict\")")
+                            }
+                            rf.mode = .Some(m)
+                        }
+                        _ => fail guard_err("`mode` must be a string"),
+                    }
+                } else if entry.key == "rules" {
+                    match entry.value {
+                        toml.Value.Table { entries: rule_entries } => {
+                            for re in rule_entries {
+                                let .Some(k) = kind_from_name(re.key) else {
+                                    fail guard_err("unknown rule `${re.key}`")
+                                }
+                                match re.value {
+                                    toml.Value.Str { v } => {
+                                        let .Some(ver) = verdict_from_name(v) else {
+                                            fail guard_err("unknown verdict `$v` for rule `${re.key}` (expected \"silent\", \"ask\", or \"block\")")
+                                        }
+                                        rf.rules.insert(k, ver)
+                                    }
+                                    _ => fail guard_err("verdict for rule `${re.key}` must be a string"),
+                                }
+                            }
+                        }
+                        _ => fail guard_err("`[rules]` must be a table"),
+                    }
+                } else if entry.key == "trust" {
+                    match entry.value {
+                        toml.Value.Array { items } => {
+                            for item in items {
+                                match item {
+                                    toml.Value.Str { v } => rf.trust.push(v.clone()),
+                                    _ => fail guard_err("`trust` entries must be strings"),
+                                }
+                            }
+                        }
+                        _ => fail guard_err("`trust` must be an array of strings"),
+                    }
+                } else if entry.key == "allow" {
+                    match entry.value {
+                        toml.Value.Array { items } => {
+                            for item in items {
+                                rf.allow.push(parse_allow_entry(item)?)
+                            }
+                        }
+                        _ => fail guard_err("`[[allow]]` must be an array of tables"),
+                    }
+                } else {
+                    fail guard_err("unknown field `${entry.key}` in rules file")
+                }
+            }
+        }
+        _ => fail guard_err("rules file must be a TOML table"),
+    }
+    rf
+}
+
+fn parse_allow_entry(val: toml.Value) -> Allow fails { GuardError } {
+    let rule_opt: Option<Kind> = .None
+    let paths: Vec<str> = []
+    let commands: Vec<str> = []
+    match val {
+        toml.Value.Table { entries } => {
+            for entry in entries {
+                if entry.key == "rule" {
+                    match entry.value {
+                        toml.Value.Str { v } => {
+                            let .Some(k) = kind_from_name(v) else {
+                                fail guard_err("unknown rule `$v` in [[allow]]")
+                            }
+                            rule_opt = .Some(k)
+                        }
+                        _ => fail guard_err("`rule` in [[allow]] must be a string"),
+                    }
+                } else if entry.key == "paths" {
+                    match entry.value {
+                        toml.Value.Array { items } => {
+                            for item in items {
+                                match item {
+                                    toml.Value.Str { v } => paths.push(v.clone()),
+                                    _ => fail guard_err("`paths` entries in [[allow]] must be strings"),
+                                }
+                            }
+                        }
+                        _ => fail guard_err("`paths` in [[allow]] must be an array"),
+                    }
+                } else if entry.key == "commands" {
+                    match entry.value {
+                        toml.Value.Array { items } => {
+                            for item in items {
+                                match item {
+                                    toml.Value.Str { v } => commands.push(v.clone()),
+                                    _ => fail guard_err("`commands` entries in [[allow]] must be strings"),
+                                }
+                            }
+                        }
+                        _ => fail guard_err("`commands` in [[allow]] must be an array"),
+                    }
+                } else {
+                    fail guard_err("unknown field `${entry.key}` in [[allow]]")
+                }
+            }
+        }
+        _ => fail guard_err("each [[allow]] entry must be a table"),
+    }
+    let .Some(rule) = rule_opt else {
+        fail guard_err("[[allow]] is missing required field `rule`")
+    }
+    Allow { rule: rule, paths: move paths, commands: move commands }
+}
+
+pub fn rules_parse(text: str, home: str) -> Rules fails { GuardError } {
+    let user = parse_rules_file(text)?
+    for a in user.allow {
+        if a.problem() is .Some(prob) {
+            fail guard_err(prob)
+        }
+    }
+    Rules {
+        user: move user,
+        project: .None,
+        home: trim_end_slashes(home),
+    }
+}
+
+pub fn Rules.tighten(mut r: Rules, text: str) fails { GuardError } {
+    let proj = parse_rules_file(text)?
+    if !proj.trust.is_empty() {
+        fail guard_err("`trust` only works in your own rules file, not a project's")
+    }
+    if !proj.allow.is_empty() {
+        fail guard_err("`[[allow]]` only works in your own rules file, not a project's")
+    }
+    r.project = .Some(move proj)
+}
+
+pub fn Rules.mode(r: Rules) -> Mode {
+    if r.user.mode is .Some(m) { m } else { Mode.Balanced }
+}
+
+pub fn Rules.set_mode(mut r: Rules, mode: Mode) {
+    r.user.mode = .Some(mode)
+}
+
+pub fn Rules.project_verdict(r: Rules, kind: Kind) -> Option<Verdict> {
+    if r.project is .Some(p) {
+        if p.rules.lookup(kind) is .Some(v) {
+            return .Some(v)
+        }
+        if p.mode is .Some(m) {
+            return .Some(m.verdict(kind))
+        }
+    }
+    .None
+}
+
+pub fn Rules.allows_with_detail(r: Rules, effect: Effect, rule_detail: str) -> bool {
+    for a in r.user.allow {
+        if a.rule == effect.kind && a.covers(effect, r.home, rule_detail) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Rules.allows(r: Rules, effect: Effect) -> bool {
+    r.allows_with_detail(effect, effect.detail)
+}
+
+pub fn Rules.verdict_with_detail(r: Rules, effect: Effect, rule_detail: str) -> Verdict {
+    let kind = effect.kind
+    if r.allows_with_detail(effect, rule_detail) {
+        return r.project_verdict(kind) ?? Verdict.Silent
+    }
+    let trusted = false
+    if kind == Kind.UnseenCode {
+        for name in r.user.trust {
+            if name == rule_detail || name == effect.detail {
+                trusted = true
+                break
+            }
+        }
+    }
+    let user_v = if trusted {
+        Verdict.Silent
+    } else if r.user.rules.lookup(kind) is .Some(v) {
+        v
+    } else {
+        r.mode().verdict(kind)
+    }
+    let proj_v = r.project_verdict(kind) ?? Verdict.Silent
+    user_v.max(proj_v)
+}
+
+pub fn Rules.verdict(r: Rules, effect: Effect) -> Verdict {
+    r.verdict_with_detail(effect, effect.detail)
+}
+
+pub fn Finding.verdict(f: Finding, rules: Rules) -> Verdict {
+    rules.verdict_with_detail(f.effect, f.rule_detail())
+}
+
+pub fn Finding.allowed_by(f: Finding, rules: Rules) -> bool {
+    rules.allows_with_detail(f.effect, f.rule_detail())
+}

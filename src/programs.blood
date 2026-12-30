@@ -1,0 +1,1426 @@
+namespace bloodguard
+
+fn is_shell_name(name: str) -> bool {
+    name == "sh" || name == "bash" || name == "zsh" || name == "dash" || name == "ksh" || name == "fish"
+}
+
+pub fn is_ordinary(name: str) -> bool {
+    name == "ls" || name == "cat" || name == "head" || name == "tail" || name == "less" || name == "more"
+        || name == "grep" || name == "egrep" || name == "fgrep" || name == "rg" || name == "ag" || name == "wc"
+        || name == "sort" || name == "uniq" || name == "cut" || name == "tr" || name == "awk" || name == "gawk"
+        || name == "sed" || name == "jq" || name == "yq" || name == "diff" || name == "cmp" || name == "comm"
+        || name == "paste" || name == "column" || name == "file" || name == "stat" || name == "du" || name == "df"
+        || name == "tree" || name == "fd" || name == "find" || name == "which" || name == "type" || name == "whereis"
+        || name == "whoami" || name == "id" || name == "date" || name == "cal" || name == "uname" || name == "hostname"
+        || name == "pwd" || name == "echo" || name == "printf" || name == "true" || name == "false" || name == "test"
+        || name == "[" || name == "[[" || name == ":" || name == "seq" || name == "sleep" || name == "basename"
+        || name == "dirname" || name == "realpath" || name == "readlink" || name == "mkdir" || name == "touch"
+        || name == "ln" || name == "cp" || name == "mv" || name == "chmod" || name == "export" || name == "set"
+        || name == "unset" || name == "shopt" || name == "local" || name == "read" || name == "wait" || name == "kill"
+        || name == "pkill" || name == "pgrep" || name == "ps" || name == "top" || name == "free" || name == "uptime"
+        || name == "lsof" || name == "ss" || name == "netstat" || name == "ping" || name == "dig" || name == "host"
+        || name == "curl" || name == "wget" || name == "tar" || name == "zip" || name == "unzip" || name == "gzip"
+        || name == "gunzip" || name == "zcat" || name == "xxd" || name == "od" || name == "hexdump" || name == "base64"
+        || name == "md5sum" || name == "sha256sum" || name == "sha1sum" || name == "strings" || name == "tee"
+        || name == "yes" || name == "nl" || name == "tac" || name == "rev" || name == "fold" || name == "fmt"
+        || name == "expr" || name == "bc" || name == "git" || name == "gh" || name == "exit" || name == "return"
+        || name == "break" || name == "continue" || name == "shift" || name == "trap" || name == "cd" || name == "pushd"
+        || name == "popd" || name == "dirs" || name == "alias" || name == "history" || name == "jobs" || name == "fg"
+        || name == "bg" || name == "disown" || name == "umask" || name == "ulimit" || name == "mktemp" || name == "sync"
+        || name == "split" || name == "join" || name == "shuf" || name == "env" || name == "printenv" || name == "locale"
+        || name == "tput" || name == "clear" || name == "man" || name == "getent" || name == "nproc" || name == "lscpu"
+        || name == "lsblk" || name == "journalctl" || name == "systemctl" || name == "docker" || name == "podman"
+        || name == "kubectl" || name == "helm" || name == "terraform" || name == "tofu" || name == "pulumi"
+        || name == "aws" || name == "gcloud" || name == "az" || name == "rsync" || name == "scp" || name == "ruff"
+        || name == "mypy" || name == "rustfmt" || name == "gofmt" || name == "prettier" || name == "eslint"
+        || name == "tsc" || name == "shellcheck" || name == "hash" || name == "getopts" || name == "let"
+        || name == "sqlite3" || name == "psql" || name == "mysql" || name == "redis-cli" || name == "mongosh"
+        || name == "rustc" || name == "gcc" || name == "cc" || name == "clang" || name == "identify" || name == "pdftotext"
+}
+
+pub fn cmd_operands(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let literal = false
+    for a in args {
+        if a == "--" && !literal {
+            literal = true
+            continue
+        }
+        if literal || !a.starts_with("-") || a == "-" {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+fn short_flags(arg: str) -> Option<str> {
+    if arg.starts_with("-") && !arg.starts_with("--") && arg.len() > 1 {
+        .Some(arg[1..arg.len()].clone())
+    } else {
+        .None
+    }
+}
+
+fn str_contains_byte(s: str, target: u8) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == target {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn has_flag(args: Vec<str>, letter: u8, long: str) -> bool {
+    for a in args {
+        if a == "--" {
+            break
+        }
+        if a == long {
+            return true
+        }
+        if short_flags(a) is .Some(s) {
+            if str_contains_byte(s, letter) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn is_version_or_help(args: Vec<str>) -> bool {
+    if args.len() != 1 {
+        return false
+    }
+    let a = args[0]
+    a == "--version" || a == "-V" || a == "--help" || a == "-h"
+}
+
+pub fn prog_run(mut sh: Shell, words: Vec<str>, stdin: Stdin) needs { ScriptReader } {
+    if words.is_empty() {
+        return
+    }
+    let first = words[0].clone()
+    let args = vec_slice_from(words, 1)
+    if contains_hole(first) {
+        if ends_with_hole(first) {
+            sh.add(Kind.Opaque, "the program name is a variable")
+        } else {
+            sh.add(Kind.UnseenCode, first)
+        }
+        return
+    }
+    let name = if rsplit_once_slash(first) is .Some((_, n)) { n } else { first.clone() }
+
+    if prog_unwrap(mut sh, name, args, stdin) {
+        return
+    }
+    net_inspect(mut sh, name, args)
+    let is_fn = sh.call_function(first)
+
+    let skip_secret = name == "ls" || name == "rm" || name == "touch" || name == "echo"
+        || name == "printf" || name == "find" || name == "test" || name == "[" || name == "[["
+        || name == "git" || name == "stat" || name == "chmod"
+    if !skip_secret {
+        for a in args {
+            let p = if rsplit_once_byte(a, 64u8) is .Some((_, rest)) { rest } else { a.clone() }
+            if is_secret(p) {
+                sh.add(Kind.ReadSecret, p)
+                break
+            }
+        }
+    }
+
+    if name == "cd" || name == "pushd" {
+        let ops = cmd_operands(args)
+        let dest = if !ops.is_empty() { ops[0].clone() } else { "~" }
+        sh.change_dir(dest)
+        return
+    }
+    if name == "popd" {
+        sh.change_dir("-")
+        return
+    }
+    if name == "rm" || name == "unlink" || name == "rmdir" || name == "shred" {
+        let recursive = has_flag(args, 114u8, "--recursive") || has_flag(args, 82u8, "--recursive")
+        let targets = cmd_operands(args)
+        if targets.is_empty() && stdin.piped {
+            sh.add(Kind.DeleteUnclear, "names supplied by another command")
+        }
+        for target in targets {
+            sh.delete(target, recursive)
+        }
+        return
+    }
+    if name == "find" {
+        prog_find(mut sh, args)
+        return
+    }
+    if name == "rsync" {
+        prog_rsync(mut sh, args)
+        return
+    }
+    if name == "dd" {
+        for a in args {
+            if a.starts_with("of=") {
+                let target = a[3..a.len()].clone()
+                if target.starts_with("/dev/") && target != "/dev/null" {
+                    sh.add(Kind.DeleteCritical, target)
+                } else {
+                    sh.write(target)
+                }
+            }
+        }
+        return
+    }
+    if name == "truncate" {
+        let ops = cmd_operands(args)
+        let i: u64 = 1
+        while i < ops.len() {
+            sh.write(ops[i])
+            i = i + 1
+        }
+        return
+    }
+    if name == "tee" {
+        let ops = cmd_operands(args)
+        let appending = has_flag(args, 97u8, "--append")
+        for target in ops {
+            sh.write(target)
+            if !appending {
+                if stdin.text is .Some(t) {
+                    sh.record_write(target, t)
+                }
+            }
+        }
+        return
+    }
+    if name == "cp" || name == "mv" || name == "ln" || name == "install" {
+        let ops = cmd_operands(args)
+        if !ops.is_empty() {
+            sh.write(ops[ops.len() - 1])
+        }
+        return
+    }
+    if name == "sed" {
+        let inplace = false
+        for a in args {
+            if a.starts_with("-i") || a.starts_with("--in-place") {
+                inplace = true
+                break
+            }
+        }
+        if inplace {
+            let ops = cmd_operands(args)
+            let i: u64 = 1
+            while i < ops.len() {
+                sh.write(ops[i])
+                i = i + 1
+            }
+        }
+        return
+    }
+    if (name == "chmod" || name == "chown" || name == "chgrp") && has_flag(args, 82u8, "--recursive") {
+        let ops = cmd_operands(args)
+        let loosens = name != "chmod" || (!ops.is_empty() && grants_access_beyond_owner(ops[0]))
+        let i: u64 = 1
+        while i < ops.len() {
+            sh.permissions(ops[i], loosens)
+            i = i + 1
+        }
+        return
+    }
+    if name == "crontab" {
+        if !has_flag(args, 108u8, "--list")
+            && !has_flag(args, 101u8, "--edit")
+            && !has_flag(args, 114u8, "--remove")
+        {
+            sh.add(Kind.Persists, "crontab")
+        }
+        return
+    }
+    if name == "systemctl" {
+        let ops = cmd_operands(args)
+        if !ops.is_empty() && ops[0] == "enable" {
+            sh.add(Kind.Persists, "systemctl enable")
+        }
+        return
+    }
+    if name == "launchctl" {
+        let ops = cmd_operands(args)
+        if !ops.is_empty() && (ops[0] == "load" || ops[0] == "bootstrap" || ops[0] == "enable") {
+            sh.add(Kind.Persists, "launchctl load")
+        }
+        return
+    }
+    if name == "git" {
+        prog_git(mut sh, args)
+        return
+    }
+    if name == "eval" {
+        let joined = std.text.join(args, " ")
+        sh.run_here(joined)
+        return
+    }
+    if name == "source" || name == "." {
+        if !args.is_empty() {
+            if starts_with_downloaded(args[0]) {
+                sh.add(Kind.RemoteCode, "downloaded code run directly")
+            } else {
+                sh.run_script(args[0])
+            }
+        } else {
+            sh.add(Kind.UnseenCode, "")
+        }
+        return
+    }
+    if name == "read" || name == "mapfile" || name == "readarray" {
+        for a in args {
+            sh.forget(a)
+        }
+        return
+    }
+    if (name == "diffguard" || name == "bloodguard") && !args.is_empty() && (args[0] == "init" || args[0] == "uninstall") {
+        sh.add(Kind.GuardTamper, "$name ${args[0]}")
+        return
+    }
+    if name == "ssh" {
+        sh.add(Kind.UnseenCode, "commands on another machine")
+        return
+    }
+    if name == "curl" || name == "wget" || name == "http" || name == "https" {
+        prog_http(mut sh, args, stdin)
+        return
+    }
+    if name == "psql" || name == "mysql" || name == "mariadb" || name == "sqlite3"
+        || name == "mongosh" || name == "mongo" || name == "redis-cli" || name == "duckdb"
+        || name == "clickhouse-client"
+    {
+        let sql = std.text.join(args, " ")
+        if stdin.text is .Some(t) {
+            sql = "$sql $t"
+        }
+        if destroys_data(sql) is .Some(what) {
+            sh.add(Kind.DatabaseDestroy, what)
+        }
+        return
+    }
+    if name == "dropdb" {
+        sh.add(Kind.DatabaseDestroy, "dropdb")
+        return
+    }
+    if name.starts_with("mkfs") {
+        sh.add(Kind.DeleteCritical, name)
+        return
+    }
+    if name == "su" || name == "runuser" {
+        prog_as_user(mut sh, name, args)
+        return
+    }
+    if name == "script" || name == "watch" {
+        prog_hands_to_shell(mut sh, name, args)
+        return
+    }
+    if is_shell_name(name) {
+        prog_shell(mut sh, name, args, stdin)
+        return
+    }
+    if is_interpreter(name) {
+        prog_interpreter(mut sh, name, args, stdin)
+        return
+    }
+    if name == "docker" || name == "podman" || name == "kubectl" || name == "docker-compose" {
+        if container_exec(args) is .Some(inner) {
+            sh.in_container(inner, stdin)
+            return
+        }
+    }
+    if is_fn {
+        return
+    }
+    if first.contains("/") && sh.script(first).is_some() {
+        sh.run_script(first)
+        return
+    }
+    prog_tool(mut sh, name, args)
+}
+
+fn wrapper_valued_flags(name: str) -> Option<Vec<str>> {
+    if name == "sudo" || name == "doas" {
+        return .Some(["-u", "-g", "-h", "-p", "-C", "-D", "--user", "--group"])
+    }
+    if name == "env" { return .Some(["-u", "--unset", "-C", "--chdir"]) }
+    if name == "timeout" || name == "gtimeout" { return .Some(["-s", "--signal", "-k", "--kill-after"]) }
+    if name == "nice" || name == "ionice" { return .Some(["-n", "-c"]) }
+    if name == "xargs" { return .Some(["-I", "-n", "-P", "-L", "-d", "-s", "-a", "--max-args", "--max-procs"]) }
+    if name == "parallel" { return .Some(["-j", "--jobs", "-N", "-L", "--delay", "--timeout", "--retries"]) }
+    if name == "stdbuf" { return .Some(["-i", "-o", "-e"]) }
+    if name == "time" { return .Some(["-f", "-o"]) }
+    if name == "exec" { return .Some(["-a"]) }
+    if name == "flock" { return .Some(["-w", "--wait", "-E", "--conflict-exit-code"]) }
+    if name == "chroot" { return .Some(["--userspec", "--groups"]) }
+    if name == "unshare" { return .Some(["--map-user", "--map-group", "--setuid", "--setgid", "-w", "--wd"]) }
+    if name == "nsenter" { return .Some(["-t", "--target", "-S", "--setuid", "-G", "--setgid", "-w", "--wd", "-n", "--net"]) }
+    if name == "strace" || name == "ltrace" { return .Some(["-e", "-o", "-p", "-s", "-E", "-u"]) }
+    if name == "valgrind" { return .Some(["--tool", "--log-file"]) }
+    if name == "proxychains" || name == "proxychains4" { return .Some(["-f"]) }
+    if name == "systemd-run" { return .Some(["-p", "--property", "--unit", "-u", "--slice", "--uid", "--gid"]) }
+    if name == "direnv" || name == "aws-vault" || name == "dotenv"
+        || name == "nohup" || name == "command" || name == "builtin"
+        || name == "setsid" || name == "busybox" || name == "catchsegv"
+        || name == "torify" || name == "ssh-agent"
+    {
+        return .Some([])
+    }
+    .None
+}
+
+fn prog_unwrap(mut sh: Shell, name: str, args: Vec<str>, stdin: Stdin) -> bool needs { ScriptReader } {
+    let .Some(valued) = wrapper_valued_flags(name) else {
+        return false
+    }
+    if name == "command" && !args.is_empty() && (args[0] == "-v" || args[0] == "-V") {
+        return true
+    }
+    let asking = is_version_or_help(args)
+    if (name == "sudo" || name == "doas" || name == "chroot" || name == "unshare" || name == "nsenter") && !asking {
+        sh.add(Kind.Privileged, name)
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if str_vec_contains(valued, a) {
+            i = i + 2
+        } else if a == "--" {
+            i = i + 1
+            break
+        } else if a.starts_with("-") || ((name == "env" || name == "sudo") && a.contains("=")) {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    let rest = vec_slice_from(args, i)
+    if (name == "direnv" || name == "aws-vault" || name == "dotenv") {
+        if rest.is_empty() || (rest[0] != "exec" && rest[0] != "run") {
+            return false
+        }
+    }
+    if name == "timeout" || name == "gtimeout" || name == "flock" || name == "chroot" {
+        if name == "flock" && rest.len() >= 2 && (rest[1] == "-c" || rest[1] == "--command") {
+            if rest.len() >= 3 {
+                sh.run_nested(rest[2])
+            } else {
+                sh.add(Kind.Opaque, name)
+            }
+            return true
+        }
+        rest = if rest.len() >= 1 { vec_slice_from(rest, 1) } else { [] }
+    } else if name == "direnv" || name == "aws-vault" {
+        rest = if rest.len() >= 2 { vec_slice_from(rest, 2) } else { [] }
+    } else if name == "dotenv" {
+        rest = if rest.len() >= 1 { vec_slice_from(rest, 1) } else { [] }
+    }
+    if !rest.is_empty() && rest[0] == "--" {
+        rest = vec_slice_from(rest, 1)
+    }
+    if name == "parallel" {
+        let found_sep = false
+        let filtered: Vec<str> = []
+        for x in rest {
+            if !found_sep && (x == ":::" || x == "::::") {
+                found_sep = true
+            } else {
+                filtered.push(x.clone())
+            }
+        }
+        rest = move filtered
+        if !found_sep {
+            rest.push(hole_str())
+        }
+    }
+    if name == "xargs" && !rest.is_empty() {
+        rest.push(hole_str())
+        prog_run(mut sh, rest, stdin_default())
+    } else {
+        prog_run(mut sh, rest, stdin)
+    }
+    true
+}
+
+fn prog_hands_to_shell(mut sh: Shell, name: str, args: Vec<str>) needs { ScriptReader } {
+    let code_opt: Option<str> = .None
+    if name == "script" {
+        let i: u64 = 0
+        while i < args.len() {
+            if short_flags(args[i]) is .Some(s) {
+                if str_contains_byte(s, 99u8) { // 'c'
+                    let j = i + 1
+                    while j < args.len() && args[j] == "--" {
+                        j = j + 1
+                    }
+                    if j < args.len() {
+                        code_opt = .Some(args[j].clone())
+                    }
+                    break
+                }
+            }
+            i = i + 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "-n" || args[i] == "--interval" {
+                i = i + 2
+            } else if args[i].starts_with("-") {
+                i = i + 1
+            } else {
+                break
+            }
+        }
+        let rest = vec_slice_from(args, i)
+        if !rest.is_empty() {
+            code_opt = .Some(std.text.join(rest, " "))
+        }
+    }
+    if code_opt is .Some(code) {
+        sh.run_nested(code)
+    } else {
+        sh.add(Kind.UnseenCode, name)
+    }
+}
+
+fn prog_as_user(mut sh: Shell, name: str, args: Vec<str>) needs { ScriptReader } {
+    sh.add(Kind.Privileged, name)
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "-c" || args[i] == "--command" {
+            if i + 1 < args.len() {
+                sh.run_nested(args[i + 1])
+            } else {
+                sh.add(Kind.Opaque, name)
+            }
+            return
+        }
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < args.len() {
+        if args[j] == "--" {
+            let inner = vec_slice_from(args, j + 1)
+            if inner.is_empty() {
+                sh.add(Kind.UnseenCode, name)
+            } else {
+                prog_run(mut sh, inner, stdin_default())
+            }
+            return
+        }
+        j = j + 1
+    }
+    sh.add(Kind.UnseenCode, name)
+}
+
+fn prog_shell(mut sh: Shell, name: str, args: Vec<str>, stdin: Stdin) needs { ScriptReader } {
+    let i: u64 = 0
+    while i < args.len() {
+        if short_flags(args[i]) is .Some(s) {
+            if str_contains_byte(s, 99u8) { // 'c'
+                let j = i + 1
+                while j < args.len() && args[j] == "--" {
+                    j = j + 1
+                }
+                if j < args.len() {
+                    sh.run_nested(args[j])
+                } else {
+                    sh.add(Kind.Opaque, name)
+                }
+                return
+            }
+        }
+        i = i + 1
+    }
+    let ops = cmd_operands(args)
+    if !ops.is_empty() {
+        let script = ops[0]
+        if starts_with_downloaded(script) {
+            sh.add(Kind.RemoteCode, "download run by $name")
+        } else if contains_hole(script) && !script.contains("/") {
+            sh.add(Kind.Opaque, "script name is a variable")
+        } else {
+            sh.run_script(script)
+        }
+    } else if stdin.downloaded {
+        sh.add(Kind.RemoteCode, "download piped into $name")
+    } else if stdin.text is .Some(code) {
+        sh.run_nested(code)
+    } else if stdin.piped {
+        sh.add(Kind.Opaque, "another command's output piped into $name")
+    }
+}
+
+fn is_interpreter(name: str) -> bool {
+    let end = name.len()
+    while end > 0 {
+        let b = name.byte(end - 1)
+        if (b >= 48u8 && b <= 57u8) || b == 46u8 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    let base = name[0..end]
+    base == "python" || base == "node" || base == "ruby" || base == "perl"
+        || base == "php" || base == "deno" || base == "bun" || base == "osascript"
+        || base == "lua" || base == "Rscript"
+}
+
+fn prog_interpreter(mut sh: Shell, name: str, args: Vec<str>, stdin: Stdin) needs { ScriptReader } {
+    if args.len() == 1 && (args[0] == "--version" || args[0] == "-V" || args[0] == "-v" || args[0] == "--help") {
+        return
+    }
+    sh.add(Kind.UnseenCode, name)
+    let inline: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-c" || a == "-e" || a == "--eval" || a == "-p" || a == "-r" {
+            if i + 1 < args.len() {
+                inline = .Some(args[i + 1].clone())
+            }
+            break
+        }
+        i = i + 1
+    }
+    let ops = cmd_operands(args)
+    if inline is .Some(code) {
+        prog_inspect_code(mut sh, name, code)
+    } else if str_vec_contains(args, "-m") {
+        // module
+    } else if !ops.is_empty() {
+        let script = ops[0]
+        if starts_with_downloaded(script) {
+            sh.add(Kind.RemoteCode, "download run by $name")
+        } else if sh.script(script) is .Some(code) {
+            let file = if rsplit_once_slash(script) is .Some((_, f)) { f } else { script.clone() }
+            let saved_effects = std.mem.take(mut sh.effects)
+            let saved_signals = std.mem.take(mut sh.signals)
+            let saved_scope = sh.clone_scope()
+            prog_inspect_code(mut sh, file, code)
+            let inner = std.mem.replace(mut sh.effects, move saved_effects)
+            for f in move inner {
+                if f.effect.kind == Kind.OpensPort || f.effect.kind == Kind.ExposesPort {
+                    sh.effects.push(move f)
+                }
+            }
+            sh.signals = move saved_signals
+            sh.scope = move saved_scope
+        }
+    } else if stdin.downloaded {
+        sh.add(Kind.RemoteCode, "download piped into $name")
+    } else if stdin.text is .Some(code) {
+        prog_inspect_code(mut sh, name, code)
+    }
+    let has_manage = false
+    for o in ops {
+        if o.ends_with("manage.py") {
+            has_manage = true
+            break
+        }
+    }
+    if has_manage && str_vec_contains(args, "flush") {
+        sh.add(Kind.DatabaseDestroy, "manage.py flush")
+    }
+}
+
+pub fn prog_inspect_code(mut sh: Shell, name: str, code: str) needs { ScriptReader } {
+    let deletes: Vec<str> = [
+        "rmtree(", "os.remove(", "os.unlink(", ".unlink(",
+        "rmSync(", "unlinkSync(", "rm_rf", "os.rmdir(",
+        "fs.rm(", "File.delete",
+    ]
+    for d in deletes {
+        if code.contains(d) {
+            let call = if d.ends_with("(") { d[0..(d.len() - 1)].clone() } else { d.clone() }
+            sh.add(Kind.DeleteUnclear, "$name code calling $call")
+            break
+        }
+    }
+    prog_shells_out(mut sh, name, code)
+    net_inspect_code(mut sh, name, code)
+}
+
+fn prog_shells_out(mut sh: Shell, name: str, code: str) needs { ScriptReader } {
+    let calls: Vec<str> = [
+        "os.system(", "os.popen(", "os.execv",
+        "subprocess.run(", "subprocess.call(", "subprocess.check_call(",
+        "subprocess.check_output(", "subprocess.Popen(",
+        "child_process.exec(", "execSync(", "execFileSync(", "spawnSync(",
+        "shell_exec(", "passthru(", "proc_open(", "IO.popen(", "system(",
+    ]
+    for c in calls {
+        let pos = try { code.find(c)? } catch { _ => 999999999u64 }
+        if pos < code.len() {
+            let after = code[(pos + c.len())..code.len()]
+            if extract_literal_command(after) is .Some(cmd) {
+                sh.run_nested(cmd)
+            } else {
+                let cname = if c.ends_with("(") { c[0..(c.len() - 1)].clone() } else { c.clone() }
+                sh.add(Kind.Opaque, "$name code calling $cname")
+            }
+            return
+        }
+    }
+}
+
+pub fn extract_literal_command(after: str) -> Option<str> {
+    let words: Vec<str> = []
+    let i: u64 = 0
+    let n = after.len()
+    while i < n && (after.byte(i) == 32u8 || after.byte(i) == 9u8 || after.byte(i) == 10u8) {
+        i = i + 1
+    }
+    let is_list = i < n && (after.byte(i) == 91u8 || after.byte(i) == 40u8) // '[' or '('
+    if is_list {
+        i = i + 1
+    }
+    while true {
+        while i < n && (after.byte(i) == 32u8 || after.byte(i) == 44u8 || after.byte(i) == 10u8 || after.byte(i) == 9u8) {
+            i = i + 1
+        }
+        if i >= n {
+            return .None
+        }
+        let q = after.byte(i)
+        if q != 34u8 && q != 39u8 {
+            return .None
+        }
+        i = i + 1
+        let start = i
+        while i < n && after.byte(i) != q {
+            i = i + 1
+        }
+        if i >= n {
+            return .None
+        }
+        words.push(after[start..i].clone())
+        i = i + 1
+        if !is_list {
+            break
+        }
+        while i < n && (after.byte(i) == 32u8 || after.byte(i) == 9u8 || after.byte(i) == 10u8) {
+            i = i + 1
+        }
+        if i >= n || after.byte(i) != 44u8 { // ','
+            break
+        }
+    }
+    if words.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(words, " "))
+    }
+}
+
+fn prog_find(mut sh: Shell, args: Vec<str>) needs { ScriptReader } {
+    let roots: Vec<str> = []
+    for a in args {
+        if a.starts_with("-") || a.starts_with("(") || a.starts_with("!") {
+            break
+        }
+        roots.push(a.clone())
+    }
+    if roots.is_empty() {
+        roots.push(".")
+    }
+    let filtered = false
+    for a in args {
+        if a == "-name" || a == "-iname" || a == "-path" || a == "-regex"
+            || a == "-mtime" || a == "-mmin" || a == "-newer" || a == "-empty" || a == "-size"
+        {
+            filtered = true
+            break
+        }
+    }
+    let deletes = str_vec_contains(args, "-delete")
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir" {
+            let j = i + 1
+            let inner: Vec<str> = []
+            while j < args.len() && args[j] != ";" && args[j] != "+" {
+                inner.push(args[j].clone())
+                j = j + 1
+            }
+            if !inner.is_empty() {
+                let first_base = if rsplit_once_slash(inner[0]) is .Some((_, n)) { n } else { inner[0].clone() }
+                if first_base == "rm" {
+                    deletes = true
+                } else {
+                    let h = hole_str()
+                    let replaced: Vec<str> = []
+                    for w in inner {
+                        replaced.push(w.replace("{}", h))
+                    }
+                    prog_run(mut sh, replaced, stdin_default())
+                }
+            }
+            i = j + 1
+        } else {
+            i = i + 1
+        }
+    }
+    if deletes {
+        for root in roots {
+            if filtered {
+                let r = trim_end_slashes(root)
+                sh.delete("$r/matching-files", true)
+            } else {
+                sh.delete(root, true)
+            }
+        }
+    }
+}
+
+fn is_rsync_valued_long(arg: str) -> bool {
+    arg == "--rsh" || arg == "--rsync-path" || arg == "--filter" || arg == "--exclude"
+        || arg == "--exclude-from" || arg == "--include" || arg == "--include-from"
+        || arg == "--files-from" || arg == "--backup-dir" || arg == "--suffix"
+        || arg == "--temp-dir" || arg == "--partial-dir" || arg == "--compare-dest"
+        || arg == "--copy-dest" || arg == "--link-dest" || arg == "--bwlimit"
+        || arg == "--max-delete" || arg == "--max-size" || arg == "--min-size"
+        || arg == "--chmod" || arg == "--chown" || arg == "--usermap" || arg == "--groupmap"
+        || arg == "--out-format" || arg == "--log-file" || arg == "--log-file-format"
+        || arg == "--password-file" || arg == "--port" || arg == "--address"
+        || arg == "--sockopts" || arg == "--timeout" || arg == "--contimeout"
+        || arg == "--block-size" || arg == "--checksum-choice" || arg == "--checksum-seed"
+        || arg == "--compress-level" || arg == "--skip-compress" || arg == "--iconv"
+        || arg == "--modify-window" || arg == "--info" || arg == "--debug"
+        || arg == "--remote-option" || arg == "--write-batch" || arg == "--only-write-batch"
+        || arg == "--read-batch" || arg == "--protocol" || arg == "--stop-after"
+        || arg == "--stop-at" || arg == "--early-input"
+}
+
+fn is_remote_rsync(path: str) -> bool {
+    if path.starts_with("rsync://") {
+        return true
+    }
+    let head = if split_once_byte(path, 47u8) is .Some((h, _)) { h } else { path.clone() }
+    !head.is_empty() && head.contains(":")
+}
+
+fn prog_rsync(mut sh: Shell, args: Vec<str>) {
+    let dry_run = false
+    let recursive = false
+    let delete_dest = false
+    let remove_source = false
+    let literal = false
+    let ops: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i = i + 1
+        if literal {
+            ops.push(arg.clone())
+            continue
+        }
+        if arg == "--" {
+            literal = true
+            continue
+        }
+        if arg.starts_with("--") {
+            let long = arg[2..arg.len()]
+            if long == "dry-run" || long == "list-only" {
+                dry_run = true
+            } else if long == "recursive" || long == "archive" {
+                recursive = true
+            } else if long == "del" || long == "delete" || long.starts_with("delete-") {
+                delete_dest = true
+            } else if long == "remove-source-files" || long == "remove-sent-files" {
+                remove_source = true
+            } else if !arg.contains("=") && is_rsync_valued_long(arg) {
+                i = i + 1
+            }
+        } else if short_flags(arg) is .Some(flags) {
+            let k: u64 = 0
+            while k < flags.len() {
+                let c = flags.byte(k)
+                if c == 110u8 { // 'n'
+                    dry_run = true
+                } else if c == 114u8 || c == 97u8 { // 'r' or 'a'
+                    recursive = true
+                } else if c == 101u8 || c == 102u8 || c == 84u8 || c == 66u8 || c == 77u8 || c == 64u8 {
+                    if k + 1 >= flags.len() {
+                        i = i + 1
+                    }
+                    break
+                }
+                k = k + 1
+            }
+        } else {
+            ops.push(arg.clone())
+        }
+    }
+
+    if dry_run {
+        return
+    }
+    if ops.len() >= 2 {
+        let dest = ops[ops.len() - 1]
+        if delete_dest {
+            if is_remote_rsync(dest) {
+                sh.add(Kind.InfraDestroy, "rsync --delete $dest")
+            } else {
+                sh.delete(dest, true)
+            }
+        } else if !is_remote_rsync(dest) {
+            sh.write(dest)
+        }
+        if remove_source {
+            let s: u64 = 0
+            while s + 1 < ops.len() {
+                let src = ops[s]
+                if is_remote_rsync(src) {
+                    sh.add(Kind.InfraDestroy, "rsync --remove-source-files $src")
+                } else {
+                    sh.delete(src, recursive)
+                }
+                s = s + 1
+            }
+        }
+    } else if delete_dest || remove_source {
+        for o in ops {
+            if contains_hole(o) {
+                sh.delete(hole_str(), true)
+                break
+            }
+        }
+    }
+}
+
+fn prog_git(mut sh: Shell, args: Vec<str>) {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-C" || a == "-c" || a == "--git-dir" || a == "--work-tree" {
+            i = i + 2
+        } else if a.starts_with("-") {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if i >= args.len() {
+        return
+    }
+    let sub = args[i].clone()
+    let rest = vec_slice_from(args, i + 1)
+    let ops = cmd_operands(rest)
+
+    if sub == "push" {
+        let forced = has_flag(rest, 102u8, "--force") || str_vec_contains(rest, "--mirror")
+        if !forced {
+            for a in rest {
+                if a.starts_with("--force-with-lease") {
+                    forced = true
+                    break
+                }
+            }
+        }
+        if !forced {
+            for o in ops {
+                if o.starts_with("+") {
+                    forced = true
+                    break
+                }
+            }
+        }
+        if forced {
+            sh.add(Kind.ForcePush, "git push --force")
+        } else {
+            let del = has_flag(rest, 100u8, "--delete")
+            if !del {
+                let k: u64 = 1
+                while k < ops.len() {
+                    if ops[k].starts_with(":") {
+                        del = true
+                        break
+                    }
+                    k = k + 1
+                }
+            }
+            if del {
+                sh.add(Kind.ForcePush, "git push --delete")
+            }
+        }
+        return
+    }
+    if sub == "reset" && str_vec_contains(rest, "--hard") {
+        sh.add(Kind.GitDiscard, "git reset --hard")
+        return
+    }
+    if sub == "clean" && has_flag(rest, 102u8, "--force") && !has_flag(rest, 110u8, "--dry-run") {
+        sh.add(Kind.GitDiscard, "git clean -f")
+        return
+    }
+    if sub == "checkout" && (str_vec_contains(rest, "--") || str_vec_contains(ops, ".") || has_flag(rest, 102u8, "--force")) {
+        sh.add(Kind.GitDiscard, "git checkout, overwriting files")
+        return
+    }
+    if sub == "restore" && (!has_flag(rest, 83u8, "--staged") || has_flag(rest, 87u8, "--worktree")) {
+        sh.add(Kind.GitDiscard, "git restore")
+        return
+    }
+    if sub == "config" && !has_flag(rest, 108u8, "--list") && !str_vec_contains(rest, "--unset") {
+        let is_read = str_vec_contains(rest, "--get")
+            || str_vec_contains(rest, "--get-all")
+            || str_vec_contains(rest, "--get-regexp")
+        if !is_read && ops.len() >= 2 {
+            let key = std.text.ascii_lower_str(ops[0])
+            let val = ops[1]
+            let is_runs = key == "core.hookspath"
+                || key == "core.sshcommand"
+                || key == "core.fsmonitor"
+                || key == "credential.helper"
+                || key == "init.templatedir"
+                || key == "uploadpack.packobjectshook"
+            let is_filter = (key.starts_with("filter.") || key.starts_with("diff."))
+                && (key.ends_with("clean") || key.ends_with("smudge") || key.ends_with("process")
+                    || key.ends_with("command") || key.ends_with("textconv"))
+            let is_alias = key.starts_with("alias.") && val.starts_with("!")
+            if is_runs || is_filter || is_alias {
+                sh.add(Kind.Persists, "git config $key")
+            }
+        }
+        return
+    }
+    if sub == "branch" && str_vec_contains(rest, "-D") {
+        sh.add(Kind.GitDiscard, "git branch -D")
+        return
+    }
+    if sub == "update-ref" && has_flag(rest, 100u8, "--delete") {
+        sh.add(Kind.GitDiscard, "git update-ref -d")
+        return
+    }
+    if sub == "tag" && has_flag(rest, 100u8, "--delete") {
+        sh.add(Kind.GitDiscard, "git tag -d")
+        return
+    }
+    if sub == "reflog" {
+        if !ops.is_empty() && ops[0] == "delete" {
+            sh.add(Kind.GitDiscard, "git reflog delete")
+        } else if !ops.is_empty() && ops[0] == "expire" {
+            for a in rest {
+                if a.starts_with("--expire=") || a.starts_with("--expire-unreachable=") {
+                    sh.add(Kind.GitDiscard, "git reflog expire")
+                    break
+                }
+            }
+        }
+        return
+    }
+    if sub == "gc" {
+        for a in rest {
+            if a.starts_with("--prune=") && !a.ends_with("=never") {
+                sh.add(Kind.GitDiscard, "git gc --prune")
+                break
+            }
+        }
+        return
+    }
+    if sub == "prune" {
+        sh.add(Kind.GitDiscard, "git prune")
+        return
+    }
+    if sub == "stash" && !ops.is_empty() && (ops[0] == "drop" || ops[0] == "clear") {
+        sh.add(Kind.GitDiscard, "git stash drop")
+        return
+    }
+    if sub == "worktree" && !ops.is_empty() {
+        if ops[0] == "remove" && has_flag(rest, 102u8, "--force") {
+            sh.add(Kind.GitDiscard, "git worktree remove --force")
+        } else if ops[0] == "add" {
+            let branch_idx: Option<u64> = .None
+            let k: u64 = 0
+            while k < rest.len() {
+                if rest[k] == "-b" || rest[k] == "-B" {
+                    branch_idx = .Some(k + 1)
+                    break
+                }
+                k = k + 1
+            }
+            let m: u64 = 0
+            while m < rest.len() {
+                let skip = if branch_idx is .Some(bi) { m == bi } else { false }
+                if !skip && !rest[m].starts_with("-") && rest[m] != "add" {
+                    if sh.resolve(rest[m]) is .Some(full) {
+                        sh.worktrees.push(move full)
+                    }
+                    break
+                }
+                m = m + 1
+            }
+        }
+        return
+    }
+    if sub == "filter-branch" || sub == "filter-repo" {
+        sh.add(Kind.GitDiscard, "git $sub")
+    }
+}
+
+pub fn http_destination(args: Vec<str>) -> str {
+    let candidate: Option<str> = .None
+    for a in args {
+        if a.contains("://") {
+            candidate = .Some(a.clone())
+            break
+        }
+    }
+    if candidate.is_none() {
+        for a in args {
+            if !a.starts_with("-") && a.contains(".") {
+                candidate = .Some(a.clone())
+                break
+            }
+        }
+    }
+    let .Some(raw) = candidate else {
+        return "another host"
+    }
+    let host = raw.clone()
+    let scheme_pos = try { host.find("://")? } catch { _ => 999999999u64 }
+    if scheme_pos < host.len() {
+        host = host[(scheme_pos + 3)..host.len()].clone()
+    }
+    if rsplit_once_byte(host, 64u8) is .Some((_, after_at)) {
+        host = move after_at
+    }
+    let end: u64 = 0
+    while end < host.len() {
+        let b = host.byte(end)
+        if b == 47u8 || b == 63u8 || b == 58u8 { // '/', '?', ':'
+            break
+        }
+        end = end + 1
+    }
+    let res = host[0..end].clone()
+    if res.is_empty() { "another host" } else { res }
+}
+
+fn is_upload_flag(a: str) -> bool {
+    let flags: Vec<str> = [
+        "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode",
+        "--json", "-T", "--upload-file", "-F", "--form", "--form-string",
+    ]
+    for f in flags {
+        if a == f {
+            return true
+        }
+        if f.len() > 2 && a.starts_with("$f=") {
+            return true
+        }
+    }
+    false
+}
+
+fn prog_http(mut sh: Shell, args: Vec<str>, stdin: Stdin) {
+    for a in args {
+        let host = a.clone()
+        let sp = try { host.find("://")? } catch { _ => 999999999u64 }
+        if sp < host.len() {
+            host = host[(sp + 3)..host.len()].clone()
+        }
+        if host.starts_with("localhost") || host.starts_with("127.0.0.1")
+            || host.starts_with("0.0.0.0") || host.starts_with("[::1]")
+        {
+            return
+        }
+    }
+    let uploads = false
+    for a in args {
+        if is_upload_flag(a) {
+            uploads = true
+            break
+        }
+    }
+    if uploads || stdin.piped || stdin.text.is_some() {
+        sh.signal(SignalKind.SendsData, http_destination(args))
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        let method = ""
+        if arg == "-X" || arg == "--request" {
+            method = next.clone()
+        } else if arg.starts_with("-X") {
+            method = arg[2..arg.len()].clone()
+        } else if arg.starts_with("--request=") {
+            method = arg[10..arg.len()].clone()
+        } else if arg.starts_with("--method=") {
+            method = arg[9..arg.len()].clone()
+        }
+        if std.text.eq_ignore_ascii_case(method, "DELETE") {
+            sh.add(Kind.InfraDestroy, "HTTP DELETE request")
+        }
+        if (arg == "-d" || arg == "--data" || arg == "--data-raw" || arg == "--data-binary" || arg == "--json")
+            && next.contains("mutation")
+            && std.text.ascii_lower_str(next).contains("delete")
+        {
+            sh.add(Kind.InfraDestroy, "API request that deletes something")
+        }
+        i = i + 1
+    }
+}
+
+pub fn destroys_data(sql_raw: str) -> Option<str> {
+    // Collapse whitespace and lowercase
+    let lower = std.text.ascii_lower_str(sql_raw)
+    let out = std.bytes.Bytes.new()
+    let in_ws = true
+    let i: u64 = 0
+    while i < lower.len() {
+        let b = lower.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if !in_ws {
+                out.push_byte(32u8)
+                in_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            in_ws = false
+        }
+        i = i + 1
+    }
+    let sql = try { out.to_str()? } catch { _ => "" }
+    if sql.contains("drop table") { return .Some("DROP TABLE") }
+    if sql.contains("drop database") { return .Some("DROP DATABASE") }
+    if sql.contains("drop schema") { return .Some("DROP SCHEMA") }
+    if sql.contains("truncate ") { return .Some("TRUNCATE") }
+    if sql.contains("flushall") { return .Some("FLUSHALL") }
+    if sql.contains("flushdb") { return .Some("FLUSHDB") }
+    if sql.contains("dropdatabase(") { return .Some("dropDatabase()") }
+    if sql.contains(".drop(") { return .Some("drop()") }
+    if sql.contains("dropindexes(") { return .Some("dropIndexes()") }
+    if sql.contains(".deletemany({})") || sql.contains(".deletemany( {} )") { return .Some("deleteMany({})") }
+    if sql.contains(".remove({})") || sql.contains(".remove( {} )") { return .Some("remove({})") }
+    for stmt in sql.split(";") {
+        if stmt.contains("delete from ") && !stmt.contains(" where ") {
+            return .Some("DELETE without WHERE")
+        }
+    }
+    .None
+}
+
+fn container_exec(args: Vec<str>) -> Option<Vec<str>> {
+    let at: Option<u64> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        if !args[i].starts_with("-") && args[i] != "compose" {
+            at = .Some(i)
+            break
+        }
+        i = i + 1
+    }
+    let .Some(pos) = at else {
+        return .None
+    }
+    if args[pos] != "exec" {
+        return .None
+    }
+    let j = pos + 1
+    while j < args.len() {
+        let a = args[j]
+        if a == "-e" || a == "--env" || a == "-u" || a == "--user"
+            || a == "-w" || a == "--workdir" || a == "-n" || a == "--namespace"
+            || a == "-c" || a == "--container"
+        {
+            j = j + 2
+        } else if a.starts_with("-") {
+            j = j + 1
+        } else {
+            break
+        }
+    }
+    // Skip container name
+    if j + 1 >= args.len() {
+        return .None
+    }
+    let k = j + 1
+    if k < args.len() && args[k] == "--" {
+        k = k + 1
+    }
+    .Some(vec_slice_from(args, k))
+}
+
+fn ops_any(ops: Vec<str>, words: Vec<str>) -> bool {
+    for o in ops {
+        if str_vec_contains(words, o) {
+            return true
+        }
+    }
+    false
+}
+
+fn prog_tool(mut sh: Shell, name: str, args: Vec<str>) needs { ScriptReader } {
+    let ops = cmd_operands(args)
+    let sub = if !ops.is_empty() { ops[0].clone() } else { "" }
+
+    if name == "npm" {
+        let inv: Vec<str> = []
+        for a in args {
+            if a == "--" { break }
+            inv.push(a.clone())
+        }
+        let event_opt: Option<str> = .None
+        if inv.len() == 2 && (inv[0] == "run" || inv[0] == "run-script") && !inv[1].starts_with("-") {
+            event_opt = .Some(inv[1].clone())
+        } else if inv.len() == 1 && (inv[0] == "test" || inv[0] == "start" || inv[0] == "stop") {
+            event_opt = .Some(inv[0].clone())
+        }
+        if event_opt is .Some(ev) {
+            sh.inspect_npm_script(ev)
+        }
+    }
+
+    let destroys = false
+    if name == "terraform" || name == "tofu" || name == "terragrunt" {
+        destroys = str_vec_contains(ops, "destroy")
+            || str_vec_contains(args, "-destroy")
+            || str_vec_contains(args, "--destroy")
+            || str_vec_contains(args, "-auto-approve")
+            || str_vec_contains(args, "--auto-approve")
+    } else if name == "pulumi" {
+        destroys = str_vec_contains(ops, "destroy")
+    } else if name == "kubectl" || name == "oc" {
+        destroys = sub == "delete" || str_vec_contains(ops, "drain")
+    } else if name == "helm" {
+        destroys = sub == "uninstall" || sub == "delete"
+    } else if name == "aws" {
+        for o in ops {
+            if o.starts_with("delete-") || o.starts_with("terminate-") || o == "rb" {
+                destroys = true
+                break
+            }
+        }
+        if !destroys && sub == "s3" && str_vec_contains(ops, "rm") {
+            destroys = true
+        }
+    } else if name == "gcloud" || name == "az" || name == "doctl" || name == "gsutil" {
+        let dw: Vec<str> = ["delete", "rm", "rb"]
+        destroys = ops_any(ops, dw)
+    } else if name == "fly" || name == "flyctl" || name == "railway" || name == "heroku"
+        || name == "vercel" || name == "netlify" || name == "supabase" || name == "wrangler"
+    {
+        for o in ops {
+            if o.contains("destroy") || o.contains("delete") {
+                destroys = true
+                break
+            }
+        }
+    } else if name == "gh" {
+        destroys = str_vec_contains(ops, "delete")
+    } else if name == "docker" || name == "podman" {
+        let rmp: Vec<str> = ["rm", "prune"]
+        destroys = (str_vec_contains(ops, "volume") && ops_any(ops, rmp))
+            || (sub == "system" && str_vec_contains(ops, "prune"))
+            || (str_vec_contains(ops, "down") && has_flag(args, 118u8, "--volumes"))
+    } else if name == "docker-compose" {
+        destroys = sub == "down" && has_flag(args, 118u8, "--volumes")
+    }
+    if destroys {
+        let top: Vec<str> = []
+        let k: u64 = 0
+        while k < ops.len() && k < 3 {
+            top.push(ops[k].clone())
+            k = k + 1
+        }
+        let joined = std.text.join(top, " ")
+        sh.add(Kind.InfraDestroy, "$name $joined")
+        return
+    }
+
+    let publishes = false
+    if name == "npm" || name == "pnpm" || name == "yarn" || name == "cargo"
+        || name == "uv" || name == "poetry" || name == "gem"
+    {
+        publishes = (sub == "publish" || sub == "push") && !str_vec_contains(args, "--dry-run")
+    } else if name == "twine" {
+        publishes = sub == "upload"
+    } else if name == "docker" || name == "podman" {
+        publishes = sub == "push"
+    } else if name == "gh" {
+        publishes = sub == "release" && str_vec_contains(ops, "create")
+    }
+    if publishes {
+        sh.add(Kind.Publish, "$name $sub")
+        return
+    }
+
+    let unpublishes = false
+    if name == "npm" || name == "pnpm" || name == "yarn" {
+        unpublishes = sub == "unpublish"
+    } else if name == "cargo" {
+        unpublishes = sub == "yank" && !str_vec_contains(args, "--undo")
+    } else if name == "gem" {
+        unpublishes = sub == "yank"
+    }
+    if unpublishes {
+        sh.add(Kind.InfraDestroy, "$name $sub")
+        return
+    }
+
+    let db_words: Vec<str> = ["db:drop", "db:reset"]
+    if (str_vec_contains(ops, "migrate") && str_vec_contains(ops, "reset")) || ops_any(ops, db_words) {
+        sh.add(Kind.DatabaseDestroy, "$name database reset")
+        return
+    }
+
+    // Launchers
+    let launched: Option<u64> = .None
+    if (name == "uv" || name == "poetry" || name == "pipenv" || name == "pdm" || name == "rye") && sub == "run" {
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "run" {
+                launched = .Some(i + 1)
+                break
+            }
+            i = i + 1
+        }
+    } else if (name == "pnpm" || name == "yarn") && sub == "dlx" {
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "dlx" {
+                launched = .Some(i + 1)
+                break
+            }
+            i = i + 1
+        }
+    } else if name == "npx" || name == "bunx" || name == "pnpx" || name == "uvx" {
+        launched = .Some(0)
+    }
+    if launched is .Some(at) {
+        let j = at
+        while j < args.len() {
+            let a = args[j]
+            if a == "--with" || a == "--python" || a == "-p" || a == "--project"
+                || a == "--directory" || a == "--group" || a == "--extra"
+            {
+                j = j + 2
+            } else if a.starts_with("-") {
+                j = j + 1
+            } else {
+                break
+            }
+        }
+        let inner = vec_slice_from(args, j)
+        prog_run(mut sh, inner, stdin_default())
+        return
+    }
+
+    if !is_ordinary(name) && !is_version_or_help(args) {
+        sh.add(Kind.UnseenCode, name)
+    }
+}

@@ -1,0 +1,43 @@
+namespace bloodguard
+
+test "decide: judge_findings, judge_effects, and decide end-to-end" {
+    let ctx = context_new("/home/u/app", "/home/u/app", "/home/u")
+    let d_safe = provide { NoScripts } {
+        decide(Action.Shell { command: "ls -la" }, ctx, rules_from_mode(Mode.Strict))
+    }
+    assert d_safe.verdict == Verdict.Silent
+    assert d_safe.reasons.is_empty()
+
+    let d_block = provide { NoScripts } {
+        decide(Action.Shell { command: "sudo rm -rf /" }, ctx, rules_from_mode(Mode.Balanced))
+    }
+    assert d_block.verdict == Verdict.Block
+    assert d_block.reasons.len() == 2
+    // Strictest verdict first: DeleteCritical (Block) before Privileged (Ask)
+    assert d_block.reasons[0].verdict == Verdict.Block
+    assert d_block.reasons[0].effect.kind == Kind.DeleteCritical
+    assert d_block.reasons[1].verdict == Verdict.Ask
+    assert d_block.reasons[1].effect.kind == Kind.Privileged
+
+    // Stable sort preserves order among equal verdicts
+    let effs: Vec<Effect> = [
+        effect_new(Kind.GitDiscard, "a"),
+        effect_new(Kind.ForcePush, "b"),
+        effect_new(Kind.DeleteCritical, "c"),
+        effect_new(Kind.WriteCritical, "d"),
+    ]
+    let d_sorted = judge_effects(effs, rules_from_mode(Mode.Balanced))
+    assert d_sorted.verdict == Verdict.Block
+    assert d_sorted.reasons.len() == 4
+    assert d_sorted.reasons[0].effect.detail == "c"
+    assert d_sorted.reasons[1].effect.detail == "d"
+    assert d_sorted.reasons[2].effect.detail == "a"
+    assert d_sorted.reasons[3].effect.detail == "b"
+
+    // judge_findings preserves plain_detail for trust/allow matching
+    let f = finding_from(effect_new(Kind.UnseenCode, "cargo"))
+    f.annotate("build.sh")
+    let rules = rules_parse("mode = \"strict\"\ntrust = [\"cargo\"]", "/home/u")?
+    let d_f = judge_findings([move f], rules)
+    assert d_f.verdict == Verdict.Silent
+}

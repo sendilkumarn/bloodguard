@@ -1,0 +1,64 @@
+namespace bloodguard
+
+pub fn decide(action: Action, ctx: Context, rules: Rules) -> Decision needs { ScriptReader } {
+    let report = analyze_findings(action, ctx)
+    judge_findings(report.effects, rules)
+}
+
+pub fn judge_findings(findings: Vec<Finding>, rules: Rules) -> Decision {
+    let reasons: Vec<Reason> = []
+    for f in findings {
+        let v = f.verdict(rules)
+        if v != Verdict.Silent {
+            let target: Option<str> = if f.effect.target is .Some(t) { .Some(t.clone()) } else { .None }
+            reasons.push(Reason {
+                verdict: v,
+                effect: Effect {
+                    kind: f.effect.kind,
+                    detail: f.effect.detail.clone(),
+                    target: move target,
+                },
+            })
+        }
+    }
+    sort_reasons_desc(mut reasons)
+    let verdict = if reasons.is_empty() { Verdict.Silent } else { reasons[0].verdict }
+    Decision { verdict: verdict, reasons: move reasons }
+}
+
+pub fn judge_effects(effects: Vec<Effect>, rules: Rules) -> Decision {
+    let reasons: Vec<Reason> = []
+    for e in effects {
+        let v = rules.verdict(e)
+        if v != Verdict.Silent {
+            let target: Option<str> = if e.target is .Some(t) { .Some(t.clone()) } else { .None }
+            reasons.push(Reason {
+                verdict: v,
+                effect: Effect {
+                    kind: e.kind,
+                    detail: e.detail.clone(),
+                    target: move target,
+                },
+            })
+        }
+    }
+    sort_reasons_desc(mut reasons)
+    let verdict = if reasons.is_empty() { Verdict.Silent } else { reasons[0].verdict }
+    Decision { verdict: verdict, reasons: move reasons }
+}
+
+/// Stable insertion sort descending by verdict rank (strictest first).
+fn sort_reasons_desc(mut reasons: Vec<Reason>) {
+    let n = reasons.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && reasons[j].verdict.rank() > reasons[j - 1].verdict.rank() {
+            let a = try { std.Vec.replace(mut reasons, j, Reason { verdict: Verdict.Silent, effect: effect_new(Kind.Opaque, "") })? } catch { _ => break }
+            let b = try { std.Vec.replace(mut reasons, j - 1, move a)? } catch { _ => break }
+            let _ = try { std.Vec.replace(mut reasons, j, move b)? } catch { _ => break }
+            j = j - 1
+        }
+        i = i + 1
+    }
+}

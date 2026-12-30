@@ -1,0 +1,145 @@
+namespace bloodguard
+
+test "programs: operands and has_flag helpers" {
+    assert cmd_operands(["-rf", "a", "b"]) == ["a", "b"]
+    assert cmd_operands(["a", "-rf", "b"]) == ["a", "b"]
+    assert cmd_operands(["--", "-rf"]) == ["-rf"]
+    assert cmd_operands(["-rf"]) == []
+    assert cmd_operands(["-"]) == ["-"]
+
+    assert has_flag(["-r", "-f", "/"], 114u8, "--recursive")
+    assert has_flag(["-rf", "/"], 114u8, "--recursive")
+    assert has_flag(["-rf", "/"], 102u8, "--force")
+    assert has_flag(["--recursive", "/"], 114u8, "--recursive")
+    assert !has_flag(["-f", "/"], 114u8, "--recursive")
+    assert !has_flag(["--", "-rf"], 114u8, "--recursive")
+    assert !has_flag(["--force"], 114u8, "--recursive")
+}
+
+test "programs: extract_literal_command" {
+    assert extract_literal_command("\"rm -rf /\")") == .Some("rm -rf /")
+    assert extract_literal_command("'rm -rf /')") == .Some("rm -rf /")
+    assert extract_literal_command(" \"rm -rf /\" )") == .Some("rm -rf /")
+    assert extract_literal_command("[\"rm\", \"-rf\", \"/\"]") == .Some("rm -rf /")
+    assert extract_literal_command("['rm','-rf','/'])") == .Some("rm -rf /")
+    assert extract_literal_command("cmd)") == .None
+    assert extract_literal_command("f'rm -rf {p}')") == .None
+    assert extract_literal_command("") == .None
+    assert extract_literal_command("(") == .None
+    assert extract_literal_command("\"unterminated") == .None
+}
+
+test "programs: http_destination" {
+    assert http_destination(["https://example.com/path"]) == "example.com"
+    assert http_destination(["https://example.com:8443/p?q=1"]) == "example.com"
+    assert http_destination(["example.com/p"]) == "example.com"
+    assert http_destination(["https://user:pw@example.com/p"]) == "example.com"
+    assert http_destination(["-X", "POST"]) == "another host"
+}
+
+test "programs: destroys_data SQL, Redis, and MongoDB" {
+    assert destroys_data("DROP TABLE users") == .Some("DROP TABLE")
+    assert destroys_data("drop   table  users") == .Some("DROP TABLE")
+    assert destroys_data("DROP DATABASE app") == .Some("DROP DATABASE")
+    assert destroys_data("DROP SCHEMA public") == .Some("DROP SCHEMA")
+    assert destroys_data("TRUNCATE users") == .Some("TRUNCATE")
+    assert destroys_data("FLUSHALL") == .Some("FLUSHALL")
+    assert destroys_data("FLUSHDB") == .Some("FLUSHDB")
+    assert destroys_data("db.dropDatabase()") == .Some("dropDatabase()")
+    assert destroys_data("db.users.drop()") == .Some("drop()")
+    assert destroys_data("db.users.dropIndexes()") == .Some("dropIndexes()")
+    assert destroys_data("db.users.deleteMany({})") == .Some("deleteMany({})")
+    assert destroys_data("db.users.remove({})") == .Some("remove({})")
+    assert destroys_data("DELETE FROM users") == .Some("DELETE without WHERE")
+
+    // Safe queries stay None
+    assert destroys_data("DELETE FROM users WHERE id = 1") == .None
+    assert destroys_data("SELECT * FROM users") == .None
+    assert destroys_data("UPDATE users SET x = 1") == .None
+    assert destroys_data("SELECT dropped FROM events") == .None
+}
+
+test "programs: wrappers, chmod, crontab, git config, publish/unpublish, launchers" {
+    // Wrappers
+    assert_kinds("doas rm -rf /", [Kind.Privileged, Kind.DeleteCritical])
+    assert_kinds("chroot /mnt rm -rf /", [Kind.Privileged, Kind.DeleteCritical])
+    assert_kinds("su root -c 'rm -rf /'", [Kind.Privileged, Kind.DeleteCritical])
+    assert_kinds("su root", [Kind.Privileged, Kind.UnseenCode])
+    assert_kinds("runuser -u root -- rm -rf /", [Kind.Privileged, Kind.DeleteCritical])
+    assert_kinds("rsync -a --delete -e ssh empty/ data/", [Kind.DeleteProject])
+    assert_kinds("flock /tmp/l -c 'rm -rf /'", [Kind.DeleteCritical])
+    assert_kinds("script -qc 'rm -rf /' /dev/null", [Kind.DeleteCritical])
+    assert_kinds("watch -n 1 rm -rf /", [Kind.DeleteCritical])
+    assert_kinds("watch -d", [Kind.UnseenCode])
+    assert_kinds("rsync -a --delete empty/ data/ -e /", [Kind.DeleteProject])
+    assert_kinds("direnv exec . rm -rf /", [Kind.DeleteCritical])
+    assert_kinds("aws-vault exec prod -- terraform destroy", [Kind.InfraDestroy])
+    assert_kinds("dotenv run rm -rf /", [Kind.DeleteCritical])
+    assert_kinds("parallel rm -rf ::: /", [Kind.DeleteCritical])
+    assert_kinds("command -v rm", [])
+
+    // Permissions
+    assert_kinds("chmod -R 777 ~/.ssh", [Kind.PermissionsCritical])
+    assert_kinds("chmod -R 700 ~/.ssh", [])
+    assert_kinds("chmod -R 000 /", [Kind.PermissionsCritical])
+    assert_kinds("chown -R me:me .", [])
+    assert_kinds("chown -R root:root /etc", [Kind.PermissionsCritical])
+
+    // Persistence
+    assert_kinds("crontab mycron", [Kind.Persists])
+    assert_kinds("crontab -l", [])
+    assert_kinds("systemctl enable foo.service", [Kind.Persists])
+    assert_kinds("launchctl load ~/Library/LaunchAgents/a.plist", [Kind.Persists])
+    assert_kinds("git config core.hooksPath /tmp/h", [Kind.Persists])
+    assert_kinds("git config alias.p '!rm -rf /'", [Kind.Persists])
+    assert_kinds("git config user.name Alice", [])
+    assert_kinds("git config --get core.hooksPath", [])
+
+    // Git discard variants
+    assert_kinds("git branch -D feat", [Kind.GitDiscard])
+    assert_kinds("git update-ref -d refs/heads/feat", [Kind.GitDiscard])
+    assert_kinds("git tag -d v1.0", [Kind.GitDiscard])
+    assert_kinds("git reflog delete HEAD@{0}", [Kind.GitDiscard])
+    assert_kinds("git reflog expire --expire=now --all", [Kind.GitDiscard])
+    assert_kinds("git gc --prune=now", [Kind.GitDiscard])
+    assert_kinds("git gc --prune=never", [])
+    assert_kinds("git prune", [Kind.GitDiscard])
+    assert_kinds("git stash drop", [Kind.GitDiscard])
+    assert_kinds("git worktree remove -f ../wt", [Kind.GitDiscard])
+    assert_kinds("git restore file.txt", [Kind.GitDiscard])
+    assert_kinds("git restore --staged file.txt", [])
+
+    // Publish & unpublish
+    assert_kinds("cargo publish", [Kind.Publish])
+    assert_kinds("cargo publish --dry-run", [Kind.UnseenCode])
+    assert_kinds("cargo yank --vers 0.1.0", [Kind.InfraDestroy])
+    assert_kinds("cargo yank --undo --vers 0.1.0", [Kind.UnseenCode])
+    assert_kinds("npm unpublish foo@1.0.0", [Kind.InfraDestroy])
+    assert_kinds("twine upload dist/*", [Kind.Publish])
+    assert_kinds("docker push myimg:latest", [Kind.Publish])
+    assert_kinds("gh release create v1.0", [Kind.Publish])
+
+    // Guard tamper CLI
+    assert_kinds("diffguard uninstall", [Kind.GuardTamper])
+    assert_kinds("bloodguard init", [Kind.GuardTamper])
+
+    // Interpreter shells out
+    assert_kinds("python3 -c 'import os; os.system(\"rm -rf /\")'", [Kind.DeleteCritical, Kind.UnseenCode])
+    assert_kinds("python3 -c 'import os; os.system(cmd)'", [Kind.Opaque, Kind.UnseenCode])
+    assert_kinds("python3 --version", [])
+
+    // Launchers
+    assert_kinds("uv run python3 -m http.server", [Kind.ExposesPort, Kind.UnseenCode])
+    assert_kinds("npx vite --host", [Kind.ExposesPort, Kind.UnseenCode])
+    assert_kinds("prisma migrate reset", [Kind.DatabaseDestroy])
+    assert_kinds("rails db:drop", [Kind.DatabaseDestroy])
+
+    // rsync dry-run is silent
+    assert_kinds("rsync -an --delete empty/ /", [])
+    // sed -i outside project
+    assert_kinds("sed -i 's/a/b/' /etc/passwd", [Kind.WriteCritical])
+    // mkfs
+    assert_kinds("mkfs.ext4 /dev/sda1", [Kind.DeleteCritical])
+    // dropdb
+    assert_kinds("dropdb prod", [Kind.DatabaseDestroy])
+}

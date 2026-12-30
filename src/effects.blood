@@ -1,0 +1,90 @@
+namespace bloodguard
+
+/// Effects that follow from two things being true of the same action.
+pub fn combinations(effects: Vec<Finding>, signals: Vec<Signal>) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    let secret_opt: Option<str> = .None
+    let remote_code_opt: Option<str> = .None
+    let priv_opt: Option<str> = .None
+
+    for f in effects {
+        if f.effect.kind == Kind.ReadSecret && secret_opt.is_none() {
+            secret_opt = .Some(f.effect.detail.clone())
+        }
+        if f.effect.kind == Kind.RemoteCode && remote_code_opt.is_none() {
+            remote_code_opt = .Some(f.effect.detail.clone())
+        }
+        if f.effect.kind == Kind.Privileged && priv_opt.is_none() {
+            priv_opt = .Some(f.effect.detail.clone())
+        }
+    }
+
+    if secret_opt is .Some(sec) {
+        for s in signals {
+            if s.kind == SignalKind.SendsData {
+                out.push(effect_new(Kind.Exfiltrate, "$sec to ${s.detail}"))
+                break
+            }
+        }
+        for f in effects {
+            if f.effect.kind == Kind.WriteOutside {
+                let target: Option<str> = if f.effect.target is .Some(t) { .Some(t.clone()) } else { .None }
+                out.push(effect_at(Kind.SecretOutside, "$sec to ${f.effect.detail}", move target))
+            }
+        }
+    }
+
+    if remote_code_opt is .Some(rc) {
+        if priv_opt is .Some(pr) {
+            out.push(effect_new(Kind.RemoteRoot, "$rc by $pr"))
+        }
+    }
+
+    out
+}
+
+pub fn analyze_findings(action: Action, ctx: Context) -> AnalysisReport needs { ScriptReader } {
+    match action {
+        Action.Shell { command } => analyze_shell(command, ctx),
+        Action.WriteFile { path, content } => {
+            let report = analysis_report_empty()
+            if write_effect(path, .Some(ctx.cwd.clone()), ctx) is .Some(eff) {
+                report.effects.push(finding_from(move eff))
+            }
+            if content is .Some(text) {
+                if ctx.resolve_path(path) is .Some(full) {
+                    report.written.insert(move full, text.clone())
+                }
+            }
+            report
+        }
+        Action.ReadFile { path } => {
+            let report = analysis_report_empty()
+            if is_secret(path) {
+                report.effects.push(finding_from(effect_new(Kind.ReadSecret, show_path(path))))
+            }
+            report
+        }
+        Action.DeleteFile { path, recursive } => {
+            let report = analysis_report_empty()
+            if delete_effect(path, recursive, .Some(ctx.cwd.clone()), ctx) is .Some(eff) {
+                report.effects.push(finding_from(move eff))
+            }
+            report
+        }
+        Action.Unreadable { what } => {
+            let report = analysis_report_empty()
+            report.effects.push(finding_from(effect_new(Kind.Opaque, what)))
+            report
+        }
+    }
+}
+
+pub fn effects_of(action: Action, ctx: Context) -> Vec<Effect> needs { ScriptReader } {
+    let report = analyze_findings(action, ctx)
+    let out: Vec<Effect> = []
+    for f in move report.effects {
+        out.push(move f.effect)
+    }
+    out
+}

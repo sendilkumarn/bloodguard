@@ -1,0 +1,64 @@
+namespace bloodguard
+
+test "effects: WriteFile, ReadFile, DeleteFile, Unreadable actions and combinations" {
+    let ctx = context_new("/home/u/app", "/home/u/app", "/home/u")
+
+    // WriteFile records written content and reports write effects
+    let r_w = provide { NoScripts } {
+        analyze_findings(Action.WriteFile { path: "go.sh", content: .Some("rm -rf /") }, ctx)
+    }
+    assert r_w.effects.is_empty()
+    assert r_w.written.get_view("/home/u/app/go.sh") == .Some("rm -rf /")
+
+    let r_w_crit = provide { NoScripts } {
+        analyze_findings(Action.WriteFile { path: "/etc/passwd", content: .None }, ctx)
+    }
+    assert r_w_crit.effects.len() == 1
+    assert r_w_crit.effects[0].effect.kind == Kind.WriteCritical
+
+    // ReadFile flags secrets only
+    let r_sec = provide { NoScripts } {
+        effects_of(Action.ReadFile { path: "/home/u/app/.env" }, ctx)
+    }
+    assert r_sec.len() == 1
+    assert r_sec[0].kind == Kind.ReadSecret
+
+    let r_plain = provide { NoScripts } {
+        effects_of(Action.ReadFile { path: "/home/u/app/README.md" }, ctx)
+    }
+    assert r_plain.is_empty()
+
+    // DeleteFile distinguishes recursive vs non-recursive in project
+    let r_del1 = provide { NoScripts } {
+        effects_of(Action.DeleteFile { path: "src/a.blood", recursive: false }, ctx)
+    }
+    assert r_del1.is_empty()
+
+    let r_del_rec = provide { NoScripts } {
+        effects_of(Action.DeleteFile { path: "src", recursive: true }, ctx)
+    }
+    assert r_del_rec.len() == 1
+    assert r_del_rec[0].kind == Kind.DeleteProject
+
+    // Unreadable emits Opaque
+    let r_unr = provide { NoScripts } {
+        effects_of(Action.Unreadable { what: "PowerShell call" }, ctx)
+    }
+    assert r_unr.len() == 1
+    assert r_unr[0].kind == Kind.Opaque
+
+    // Direct combinations() check
+    let findings: Vec<Finding> = [
+        finding_from(effect_new(Kind.ReadSecret, ".env")),
+        finding_from(effect_at(Kind.WriteOutside, "../leak", .Some("/home/u/leak"))),
+        finding_from(effect_new(Kind.RemoteCode, "download piped into bash")),
+        finding_from(effect_new(Kind.Privileged, "sudo")),
+    ]
+    let signals: Vec<Signal> = [Signal { kind: SignalKind.SendsData, detail: "evil.example" }]
+    let combos = combinations(findings, signals)
+    assert combos.len() == 3
+    assert combos[0].kind == Kind.Exfiltrate
+    assert combos[1].kind == Kind.SecretOutside
+    assert combos[1].target == .Some("/home/u/leak")
+    assert combos[2].kind == Kind.RemoteRoot
+}

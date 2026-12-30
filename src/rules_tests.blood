@@ -1,0 +1,101 @@
+namespace bloodguard
+
+test "rules: expand_tilde" {
+    assert expand_tilde("~", "/home/u") == "/home/u"
+    assert expand_tilde("~/.cache/**", "/home/u") == "/home/u/.cache/**"
+    assert expand_tilde("~other/x", "/home/u") == "~other/x"
+    assert expand_tilde("/var/tmp/**", "/home/u") == "/var/tmp/**"
+}
+
+test "rules: defaults, mode, overrides, trust, and allowances" {
+    let def = rules_default()
+    assert def.mode() == Mode.Balanced
+    def.set_mode(Mode.Strict)
+    assert def.mode() == Mode.Strict
+
+    let toml_text = "mode = \"strict\"\ntrust = [\"cargo\", \"npm\"]\n[rules]\nforce_push = \"silent\"\nopens_port = \"block\"\n[[allow]]\nrule = \"delete_outside\"\npaths = [\"~/.cache/**\"]\n[[allow]]\nrule = \"publish\"\ncommands = [\"gh release\"]\n"
+    let r = rules_parse(toml_text, "/home/u/")?
+    assert r.home == "/home/u"
+    assert r.mode() == Mode.Strict
+
+    // Trust silences UnseenCode for matching program (and annotated script detail)
+    assert r.verdict(effect_new(Kind.UnseenCode, "cargo")) == Verdict.Silent
+    assert r.verdict(effect_new(Kind.UnseenCode, "make")) == Verdict.Ask
+    let f_script = finding_from(effect_new(Kind.UnseenCode, "npm"))
+    f_script.annotate("build.sh")
+    assert f_script.verdict(r) == Verdict.Silent
+
+    // Explicit rule overrides
+    assert r.verdict(effect_new(Kind.ForcePush, "git push --force")) == Verdict.Silent
+    assert r.verdict(effect_new(Kind.OpensPort, "vite, port 5173")) == Verdict.Block
+
+    // Path allowance matches resolved target only
+    let eff_ok = effect_at(Kind.DeleteOutside, "~/.cache/a", .Some("/home/u/.cache/a"))
+    let eff_esc = effect_at(Kind.DeleteOutside, "~/.cache/../.ssh", .Some("/home/u/.ssh"))
+    let eff_unk = effect_at(Kind.DeleteOutside, "…", .None)
+    assert r.allows(eff_ok)
+    assert r.verdict(eff_ok) == Verdict.Silent
+    assert !r.allows(eff_esc)
+    assert r.verdict(eff_esc) == Verdict.Block
+    assert !r.allows(eff_unk)
+    assert r.verdict(eff_unk) == Verdict.Block
+
+    // Command allowance matches rule_detail or detail
+    let f_pub = finding_from(effect_new(Kind.Publish, "gh release"))
+    f_pub.annotate("release.sh")
+    assert f_pub.allowed_by(r)
+    assert f_pub.verdict(r) == Verdict.Silent
+    assert r.verdict(effect_new(Kind.Publish, "npm publish")) == Verdict.Ask
+}
+
+test "rules: project tightening only tightens and refuses trust/allow" {
+    let r = rules_parse("mode = \"quiet\"\n[[allow]]\nrule = \"force_push\"\ncommands = [\"git push --force\"]\n", "/home/u")?
+    assert r.verdict(effect_new(Kind.ForcePush, "git push --force")) == Verdict.Silent
+
+    // Project strict mode overrides user quiet mode and user allowance
+    r.tighten("mode = \"strict\"\n")?
+    assert r.verdict(effect_new(Kind.ForcePush, "git push --force")) == Verdict.Block
+    assert r.verdict(effect_new(Kind.UnseenCode, "make")) == Verdict.Ask
+
+    // Project cannot relax user's stricter rule
+    let r2 = rules_parse("mode = \"strict\"\n[rules]\nopens_port = \"block\"\n", "/home/u")?
+    r2.tighten("mode = \"quiet\"\n[rules]\nopens_port = \"silent\"\n")?
+    assert r2.verdict(effect_new(Kind.OpensPort, "vite, port 5173")) == Verdict.Block
+}
+
+test "rules: validation errors on invalid TOML, unknown fields, bad allowances" {
+    let bad_inputs: Vec<str> = [
+        "mode = 123",
+        "mode = \"unknown\"",
+        "unknown_top = true",
+        "[rules]\nnot_a_rule = \"block\"",
+        "[rules]\nforce_push = \"allow\"",
+        "[rules]\nforce_push = 1",
+        "rules = \"bad\"",
+        "trust = \"cargo\"",
+        "trust = [123]",
+        "allow = \"bad\"",
+        "[[allow]]\npaths = [\"/tmp/**\"]",
+        "[[allow]]\nrule = \"bad_rule\"\npaths = [\"/tmp/**\"]",
+        "[[allow]]\nrule = \"delete_outside\"",
+        "[[allow]]\nrule = \"delete_outside\"\npaths = [\"relative/path\"]",
+        "[[allow]]\nrule = \"delete_outside\"\nunknown_field = 1",
+        "[[allow]]\nrule = \"delete_outside\"\npaths = [123]",
+        "[[allow]]\nrule = \"delete_outside\"\ncommands = [123]",
+        "not valid toml === [",
+    ]
+    for txt in bad_inputs {
+        let failed = try {
+            let _ = rules_parse(txt, "/home/u")?
+            false
+        } catch { _ => true }
+        assert failed
+    }
+
+    // Project file refuses trust and allow
+    let r = rules_default()
+    let t_failed = try { r.tighten("trust = [\"cargo\"]")?; false } catch { _ => true }
+    assert t_failed
+    let a_failed = try { r.tighten("[[allow]]\nrule = \"publish\"\ncommands = [\"npm publish\"]")?; false } catch { _ => true }
+    assert a_failed
+}
