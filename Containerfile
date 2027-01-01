@@ -4,14 +4,14 @@ FROM debian:bookworm-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    clang-16 \
+    clang-19 \
     curl \
     git \
-    lld-16 \
+    lld-19 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl -fsSL https://blood-lang.org/install.sh | sh
-ENV PATH="/root/.blood/bin:/usr/lib/llvm-16/bin:${PATH}"
+ENV PATH="/root/.blood/bin:/usr/lib/llvm-19/bin:${PATH}"
 
 WORKDIR /src
 COPY package.blood package.lock blood-lint.json ./
