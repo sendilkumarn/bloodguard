@@ -99,7 +99,7 @@ gh attestation verify bloodguard-*.tar.gz -R sendilkumarn/bloodguard
 
 ### Build from Source
 
-Requires the [Blood](https://blood-lang.org) toolchain (`blood >= 0.0.28`):
+Requires the [Blood](https://blood-lang.org) toolchain (`blood >= 0.0.30`):
 
 ```sh
 blood check
